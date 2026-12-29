@@ -1,0 +1,272 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'wildduck-spam-trainer production service: rendered from infra/app.yml by scripts/cfn-template.ts, deployed by scripts/cfn-deploy.ts'
+
+# scripts/cfn-template.ts renders this file into the template that is deployed: it replaces
+# each <<Name>> with a deployment setting, an edge setting from SSM, the release version or the
+# S3 location of the function's zip.
+Resources:
+  WebhookLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/wildduck-spam-trainer-prod-webhook
+      RetentionInDays: 14
+      Tags:
+        - Key: Project
+          Value: Email
+        - Key: Service
+          Value: wildduck-spam-trainer
+  WebhookLambdaFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Code:
+        S3Bucket: <<ArtifactBucket>>
+        S3Key: <<ArtifactKey>>
+      Handler: handler.handler
+      Runtime: nodejs26.x
+      FunctionName: wildduck-spam-trainer-prod-webhook
+      # 1024 MB is an intentional floor (CPU share for streaming); never lower it.
+      MemorySize: 1024
+      Timeout: 25
+      Architectures: [arm64]
+      Description: wildduck-spam-trainer <<ReleaseVersion>>
+      Tags:
+        - Key: Project
+          Value: Email
+        - Key: Service
+          Value: wildduck-spam-trainer
+      # Names only, never values.
+      Environment:
+        Variables:
+          TRAINING_PROXY_KEY_PARAMETER: <<TrainingProxyKeyParameter>>
+          ORIGIN_VERIFY_SECRET_ID: <<OriginVerifySecretId>>
+      Role: <<ExecutionRoleArn>>
+      # Bounds the cost of abusive direct traffic; WildDuck posts one delivery at a time.
+      ReservedConcurrentExecutions: 5
+    DependsOn: [WebhookLogGroup]
+  # Public Function URL (AuthType NONE) behind CloudFront; the origin header is the only inbound
+  # authentication. The distribution's origin is this URL: replacing it takes the service
+  # offline. The deploy gate refuses every edit to it and to the two permissions.
+  WebhookLambdaFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      AuthType: NONE
+      TargetFunctionArn:
+        Fn::GetAtt: [WebhookLambdaFunction, Arn]
+  WebhookLambdaPermissionFnUrl:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName:
+        Fn::GetAtt: [WebhookLambdaFunction, Arn]
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+  WebhookLambdaPermissionFnUrlInvokeFunction:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName:
+        Fn::GetAtt: [WebhookLambdaFunction, Arn]
+      Action: lambda:InvokeFunction
+      Principal: '*'
+      InvokedViaFunctionUrl: true
+  # The deploy gate accepts edits of FunctionCode and FunctionConfig only.
+  ViewerRequestFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: wildduck-spam-trainer-prod-viewer-request
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Source-IP allowlist for every path except exact /healthz and /readyz; drops viewer x-origin-verify
+        Runtime: cloudfront-js-2.0
+      Tags:
+        - Key: Project
+          Value: Email
+        - Key: Service
+          Value: wildduck-spam-trainer
+      # The allowlist is the SSM value that scripts/cfn-deploy.ts read and checked.
+      FunctionCode: |
+        var ALLOWED_SOURCE_IPS = '<<AllowedSourceIps>>';
+
+        function normalizeV4(text) {
+          var parts = text.split('.');
+          if (parts.length !== 4) { return null; }
+          var out = [];
+          for (var i = 0; i < 4; i++) {
+            if (!/^[0-9]{1,3}$/.test(parts[i])) { return null; }
+            var octet = parseInt(parts[i], 10);
+            if (octet > 255) { return null; }
+            out.push(String(octet));
+          }
+          return out.join('.');
+        }
+
+        function groupsOf(part) {
+          return part === '' ? [] : part.split(':');
+        }
+
+        function normalizeV6(text) {
+          var value = text.toLowerCase();
+          var tail = [];
+          if (value.indexOf('.') !== -1) {
+            var lastColon = value.lastIndexOf(':');
+            var v4 = normalizeV4(value.slice(lastColon + 1));
+            if (v4 === null) { return null; }
+            var o = v4.split('.');
+            tail = [(parseInt(o[0], 10) * 256 + parseInt(o[1], 10)).toString(16), (parseInt(o[2], 10) * 256 + parseInt(o[3], 10)).toString(16)];
+            value = value.slice(0, lastColon + 1);
+            if (value.slice(-2) !== '::') { value = value.slice(0, -1); }
+          }
+          var halves = value.split('::');
+          if (halves.length > 2) { return null; }
+          var head = groupsOf(halves[0]);
+          var rest = halves.length === 2 ? groupsOf(halves[1]) : [];
+          var count = head.length + rest.length + tail.length;
+          var groups;
+          if (halves.length === 2) {
+            if (count > 7) { return null; }
+            var fill = [];
+            for (var z = 0; z < 8 - count; z++) { fill.push('0'); }
+            groups = head.concat(fill, rest, tail);
+          } else {
+            if (count !== 8) { return null; }
+            groups = head.concat(tail);
+          }
+          for (var g = 0; g < 8; g++) {
+            if (!/^[0-9a-f]{1,4}$/.test(groups[g])) { return null; }
+            groups[g] = parseInt(groups[g], 16).toString(16);
+          }
+          if (groups.slice(0, 5).join(':') === '0:0:0:0:0' && groups[5] === 'ffff') {
+            var high = parseInt(groups[6], 16);
+            var low = parseInt(groups[7], 16);
+            return [high >> 8, high & 255, low >> 8, low & 255].join('.');
+          }
+          return groups.join(':');
+        }
+
+        function normalizeIp(text) {
+          if (typeof text !== 'string' || text.length < 2 || text.length > 45) { return null; }
+          return text.indexOf(':') === -1 ? normalizeV4(text) : normalizeV6(text);
+        }
+
+        var ALLOWED = [];
+        var entries = ALLOWED_SOURCE_IPS.split(',');
+        for (var e = 0; e < entries.length; e++) {
+          var normalized = normalizeIp(entries[e]);
+          if (normalized !== null) { ALLOWED.push(normalized); }
+        }
+
+        function handler(event) {
+          var request = event.request;
+          // Belt and braces: CloudFront's origin custom header already overrides it.
+          if (request.headers) { delete request.headers['x-origin-verify']; }
+          // Exact matches only; every other path, however spelled, needs an allowed viewer.
+          if (request.uri === '/healthz' || request.uri === '/readyz') { return request; }
+          // event.viewer.ip is CloudFront's connection address; X-Forwarded-For is never read.
+          var viewer = normalizeIp(event.viewer ? event.viewer.ip : null);
+          if (viewer !== null && ALLOWED.indexOf(viewer) !== -1) { return request; }
+          return { statusCode: 403, statusDescription: 'Forbidden', headers: { 'cache-control': { value: 'no-store' } } };
+        }
+  # The deploy script accepts one edit here: another rotation serial in the Comment.
+  PublicDistribution:
+    Type: AWS::CloudFront::Distribution
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      DistributionConfig:
+        Aliases:
+          - Fn::ImportValue: wildduck-spam-trainer-prod-PublicDomainName
+        # A changed serial forces a distribution update, and with it re-resolution of the origin
+        # secret below, when the administrator bumps the serial after a rotation.
+        Comment: wildduck-spam-trainer webhook edge (origin secret serial <<OriginSecretRotationSerial>>)
+        Enabled: true
+        IPV6Enabled: true
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        ViewerCertificate:
+          AcmCertificateArn:
+            Fn::ImportValue: wildduck-spam-trainer-prod-CertificateArn
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+        Origins:
+          - Id: lambda-function-url
+            DomainName:
+              Fn::Select: [2, {Fn::Split: ['/', {Fn::GetAtt: [WebhookLambdaFunctionUrl, FunctionUrl]}]}]
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginReadTimeout: 30
+              OriginSSLProtocols: [TLSv1.2]
+            # Origin custom headers override any same-named viewer header.
+            OriginCustomHeaders:
+              - HeaderName: X-Origin-Verify
+                HeaderValue: '{{resolve:secretsmanager:<<OriginVerifySecretId>>:SecretString}}'
+        DefaultCacheBehavior:
+          TargetOriginId: lambda-function-url
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          # AWS managed CachingDisabled policy.
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          # AWS managed AllViewerExceptHostHeader policy.
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN:
+                Fn::GetAtt: [ViewerRequestFunction, FunctionARN]
+        # Supported errors keep their actual status/body, with no edge error-cache lifetime.
+        CustomErrorResponses:
+          - {ErrorCode: 400, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 403, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 404, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 405, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 414, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 416, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 500, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 501, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 502, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 503, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 504, ErrorCachingMinTTL: 0}
+      Tags:
+        - Key: Project
+          Value: Email
+        - Key: Service
+          Value: wildduck-spam-trainer
+  PublicDnsA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId:
+        Fn::ImportValue: wildduck-spam-trainer-prod-HostedZoneId
+      Name:
+        Fn::ImportValue: wildduck-spam-trainer-prod-PublicDomainName
+      Type: A
+      AliasTarget:
+        DNSName:
+          Fn::GetAtt: [PublicDistribution, DomainName]
+        HostedZoneId: Z2FDTNDATAQYW2
+  PublicDnsAAAA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId:
+        Fn::ImportValue: wildduck-spam-trainer-prod-HostedZoneId
+      Name:
+        Fn::ImportValue: wildduck-spam-trainer-prod-PublicDomainName
+      Type: AAAA
+      AliasTarget:
+        DNSName:
+          Fn::GetAtt: [PublicDistribution, DomainName]
+        HostedZoneId: Z2FDTNDATAQYW2
+
+# scripts/verify-deployment.mjs reads these. No output is exported: an export that another stack
+# imports would block deployments.
+Outputs:
+  WebhookLambdaFunctionUrl:
+    Description: Lambda Function URL
+    Value:
+      Fn::GetAtt: [WebhookLambdaFunctionUrl, FunctionUrl]
+  PublicWebhookUrl:
+    Value:
+      Fn::Join: ['', ['https://', {Fn::ImportValue: wildduck-spam-trainer-prod-PublicDomainName}, '/hooks/wildduck']]
+  DistributionId:
+    Value:
+      Ref: PublicDistribution
+  DistributionDomainName:
+    Value:
+      Fn::GetAtt: [PublicDistribution, DomainName]

@@ -1,4 +1,4 @@
-/** Production resource names (not values). Deployment refuses any other value (scripts/deploy.sh, CI). */
+/** Production resource names (not values). Deployment refuses any other value (scripts/cfn-template.ts, CI). */
 export const TRAINING_PROXY_KEY_PARAMETER = '/wildduck-spam-trainer/prod/training-proxy-key';
 /** Bootstrap-created secret. Its name deliberately avoids a trailing "-xxxxxx" (ARN-suffix lookalike). */
 export const ORIGIN_VERIFY_SECRET_ID = 'wildduck-spam-trainer/prod/origin-verify-key';

@@ -179,39 +179,70 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              # Serverless uses direct CreateStack/UpdateStack, not change sets or a service role.
-              # Deny alternate resource-management paths even if another policy later allows them.
+              # scripts/cfn-deploy.ts updates the existing stack through one change set that it has
+              # checked, without a service role. Deny every other way to manage resources, even if
+              # another policy later allows it.
               - Sid: DenyAlternateResourceManagement
                 Effect: Deny
-                Action: [cloudformation:CreateChangeSet, cloudformation:ExecuteChangeSet, cloudformation:CreateResource, cloudformation:UpdateResource, cloudformation:DeleteResource, cloudformation:CreateStackRefactor, cloudformation:ExecuteStackRefactor, cloudformation:ImportStacksToStackSet]
+                Action: [cloudformation:CreateStack, cloudformation:UpdateStack, cloudformation:DeleteStack, cloudformation:CreateResource, cloudformation:UpdateResource, cloudformation:DeleteResource, cloudformation:CreateStackRefactor, cloudformation:ExecuteStackRefactor, cloudformation:ImportStacksToStackSet]
                 Resource: '*'
-              - Sid: ServiceStack
+              # The key is present when a change set names resources to import. It does not cover
+              # ImportExistingResources, for which IAM has no key: ServiceStackChangeSet limits that
+              # option to the resource types of the application.
+              - Sid: DenyResourceImport
+                Effect: Deny
+                Action: cloudformation:CreateChangeSet
+                Resource: '*'
+                Condition:
+                  'Null':
+                    cloudformation:ImportResourceTypes: 'false'
+              # The deploy gate refuses every creation and removal, so the role needs neither. The
+              # update handlers of these resource types use none of these actions. (Route 53 has one
+              # permission for all record changes, so PublicDnsOnly cannot make this distinction.)
+              - Sid: DenyServiceCreationAndRemoval
+                Effect: Deny
+                Action: [lambda:CreateFunction, lambda:DeleteFunction, lambda:CreateFunctionUrlConfig, lambda:DeleteFunctionUrlConfig, lambda:AddPermission, lambda:RemovePermission, logs:CreateLogGroup, logs:DeleteLogGroup]
+                Resource: '*'
+              # A change set must declare the resource types that it works with, and only types of the
+              # application: these are RESOURCE_TYPES in scripts/cfn-template.ts. CloudFormation fails
+              # a change set that updates another type. ForAllValues alone would also accept a change
+              # set that declares nothing, so Null requires the declaration.
+              - Sid: ServiceStackChangeSet
                 Effect: Allow
-                Action: [cloudformation:CreateStack, cloudformation:UpdateStack, cloudformation:DescribeStacks, cloudformation:DescribeStackEvents, cloudformation:DescribeStackResource, cloudformation:DescribeStackResources, cloudformation:GetTemplate, cloudformation:GetTemplateSummary, cloudformation:ListStackResources, cloudformation:CancelUpdateStack, cloudformation:ContinueUpdateRollback]
-                Resource:
-                  Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/wildduck-spam-trainer-prod/*
-              - Sid: ServiceStackTags
-                Effect: Allow
-                Action: [cloudformation:TagResource, cloudformation:UntagResource]
+                Action: cloudformation:CreateChangeSet
                 Resource:
                   Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/wildduck-spam-trainer-prod/*
                 Condition:
                   ForAllValues:StringEquals:
-                    aws:TagKeys: [Project, Service]
+                    cloudformation:ResourceTypes: ['AWS::CloudFront::Distribution', 'AWS::CloudFront::Function', 'AWS::Lambda::Function', 'AWS::Lambda::Permission', 'AWS::Lambda::Url', 'AWS::Lambda::Version', 'AWS::Logs::LogGroup', 'AWS::Route53::RecordSet']
+                  'Null':
+                    cloudformation:ResourceTypes: 'false'
+              - Sid: ServiceStack
+                Effect: Allow
+                Action: [cloudformation:DeleteChangeSet, cloudformation:DescribeChangeSet, cloudformation:ExecuteChangeSet, cloudformation:DescribeStacks, cloudformation:DescribeStackEvents, cloudformation:DescribeStackResource, cloudformation:DescribeStackResources, cloudformation:GetTemplate, cloudformation:GetTemplateSummary, cloudformation:ListStackResources, cloudformation:CancelUpdateStack, cloudformation:ContinueUpdateRollback]
+                Resource:
+                  Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/wildduck-spam-trainer-prod/*
+              # A change set carries the stack's tags, and is itself a taggable resource.
+              - Sid: ServiceStackTags
+                Effect: Allow
+                Action: [cloudformation:TagResource, cloudformation:UntagResource]
+                Resource:
+                  - Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/wildduck-spam-trainer-prod/*
+                  - Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/deploy-*/*
+                Condition:
+                  ForAllValues:StringEquals:
+                    aws:TagKeys: [Project, Service, STAGE]
                   'Null':
                     aws:TagKeys: 'false'
-              - Sid: ValidateTemplate
-                Effect: Allow
-                Action: cloudformation:ValidateTemplate
-                Resource: '*'
+              # Without it S3 answers AccessDenied, not NoSuchKey, for a missing artifact.
               - Sid: ArtifactBucketRead
                 Effect: Allow
-                Action: [s3:ListBucket, s3:GetBucketLocation, s3:GetBucketVersioning, s3:GetEncryptionConfiguration, s3:GetBucketPublicAccessBlock]
+                Action: s3:ListBucket
                 Resource:
                   Fn::GetAtt: [ArtifactBucket, Arn]
               - Sid: ServiceArtifacts
                 Effect: Allow
-                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Action: [s3:GetObject, s3:PutObject]
                 Resource:
                   Fn::Sub: ${ArtifactBucket.Arn}/serverless/wildduck-spam-trainer/prod/*
               - Sid: ServiceLambda
@@ -265,33 +296,12 @@ Resources:
                 Action: secretsmanager:GetSecretValue
                 Resource:
                   Ref: OriginVerifySecret
-              # SAR: CreateDistributionWithTags is an API, authorized by CreateDistribution + TagResource.
-              # Create actions have no resource-level support, but support request-tag conditions.
-              - Sid: CreateTaggedEdge
-                Effect: Allow
-                Action: [cloudfront:CreateDistribution, cloudfront:CreateFunction]
-                Resource: '*'
-                Condition:
-                  StringEquals:
-                    aws:RequestTag/Project: Email
-                    aws:RequestTag/Service: wildduck-spam-trainer
-              # Tag-on-create cannot require a pre-existing resource tag. Confine this grant to
-              # CloudFormation's forwarded identity; without imports it cannot adopt existing resources.
-              # Never allow request-tag-only TagResource directly: that permits tag-based takeover.
-              - Sid: TagNewEdgeViaCloudFormation
-                Effect: Allow
-                Action: cloudfront:TagResource
-                Resource:
-                  - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*
-                  - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:function/wildduck-spam-trainer-prod-viewer-request
-                Condition:
-                  StringEquals:
-                    aws:CalledViaLast: cloudformation.amazonaws.com
-                    aws:RequestTag/Project: Email
-                    aws:RequestTag/Service: wildduck-spam-trainer
+              # Every grant on a distribution requires the tag that it already has. Never allow
+              # TagResource on another condition, such as the requested tags: the role could then tag
+              # another project's distribution and so take it over.
               - Sid: ManageServiceDistribution
                 Effect: Allow
-                Action: [cloudfront:GetDistribution, cloudfront:GetDistributionConfig, cloudfront:UpdateDistribution, cloudfront:DeleteDistribution, cloudfront:ListTagsForResource, cloudfront:TagResource, cloudfront:UntagResource]
+                Action: [cloudfront:GetDistribution, cloudfront:GetDistributionConfig, cloudfront:UpdateDistribution, cloudfront:ListTagsForResource, cloudfront:TagResource, cloudfront:UntagResource]
                 Resource:
                   Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*
                 Condition:
@@ -299,7 +309,7 @@ Resources:
                     aws:ResourceTag/Service: wildduck-spam-trainer
               - Sid: ManageViewerFunction
                 Effect: Allow
-                Action: [cloudfront:DescribeFunction, cloudfront:GetFunction, cloudfront:TestFunction, cloudfront:UpdateFunction, cloudfront:PublishFunction, cloudfront:DeleteFunction, cloudfront:ListTagsForResource, cloudfront:TagResource, cloudfront:UntagResource]
+                Action: [cloudfront:DescribeFunction, cloudfront:GetFunction, cloudfront:TestFunction, cloudfront:UpdateFunction, cloudfront:PublishFunction, cloudfront:ListTagsForResource, cloudfront:TagResource, cloudfront:UntagResource]
                 Resource:
                   Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:function/wildduck-spam-trainer-prod-viewer-request
               - Sid: PublicDnsOnly

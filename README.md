@@ -144,55 +144,224 @@ There is no field that could carry the training key, the origin secret, header v
 
 ## Local validation
 
-Requires Bun 1.4.4 and Node 26.
+Requires Bun 1.5.0 and Node 26.
 
 ```sh
 bun install --frozen-lockfile --ignore-scripts
 bun run validate   # typecheck, oxlint --deny-warnings, bun test, build dist/function.zip, Node 26 smoke
-bun run package    # serverless package (needs the deployed bootstrap stack, see Deployment and bootstrap)
+bun run package    # render dist/template.json with placeholders, for cfn-lint; needs no AWS access
 bun run test:release
 ```
+
+The typecheck is `bun check`. The dev dependency `tsrs` is there only for the editor's language server.
 
 Tests inject `fetch`, SSM and Secrets Manager doubles and make no network calls. The smoke test runs the built artifact under Node 26. It checks the production wiring's fail-closed behavior without AWS calls, then runs spam-training passes and one malformed-message skip through Node's real `fetch` and streams against a loopback-only stand-in. The training passes cover a learn endpoint that answers after reading the body, one that sends its 200 before reading the body (the whole message must still arrive, properly ended), and one that sends a complete 200 before reading the body (`trained` only if the whole message arrived, otherwise a retry).
 
 ## Deployment and bootstrap
 
-Main and develop pushes and their pull requests validate and build once into `dist/function.zip`. The main-only deploy job deploys that exact artifact. It uses short-lived GitHub OIDC credentials; no long-lived AWS key exists anywhere.
+Main and develop pushes and their pull requests validate and build once into `dist/function.zip`. The main-only deploy job deploys that exact artifact: the verify job passes it the zip's sha256, and it refuses any other zip. It uses short-lived GitHub OIDC credentials and installs no npm package; no long-lived AWS key exists anywhere.
 
-Deployment is a single phase with two stacks.
+There are two stacks, both plain CloudFormation.
 
-The administrator-owned bootstrap stack (`infra/bootstrap.yml`, deployed once) owns:
+The administrator-owned bootstrap stack (`infra/bootstrap.yml`) owns:
 - the certificate and the origin-verify secret
 - the artifact bucket, the Lambda execution role and the GitHub deploy role
 - two admin-owned SSM String parameters, `/wildduck-spam-trainer/prod/allowed-source-ips` and `/wildduck-spam-trainer/prod/origin-secret-rotation-serial`, set from the bootstrap parameters `AllowedSourceIps` and `OriginSecretRotationSerial`
 
-It exports `wildduck-spam-trainer-prod-CertificateArn`, `wildduck-spam-trainer-prod-HostedZoneId` and `wildduck-spam-trainer-prod-PublicDomainName`, which the Serverless stack imports.
+It exports `wildduck-spam-trainer-prod-CertificateArn`, `wildduck-spam-trainer-prod-HostedZoneId` and `wildduck-spam-trainer-prod-PublicDomainName`, which the application stack imports.
 
-The Serverless stack `wildduck-spam-trainer-prod` is deployed by CI from `main`. In one deploy it creates:
-- the Lambda and its Function URL
+The application stack `wildduck-spam-trainer-prod` (`infra/app.yml`) is updated by CI from `main`. It owns:
+- the Lambda, its log group, its Function URL and the two permissions for that URL
 - the CloudFront viewer-request function and the CloudFront distribution, using AWS's managed AllViewerExceptHostHeader origin request policy
 - the DNS A and AAAA records for `wildduck-spam-training.rungie.com`
 
-`scripts/deploy.sh` reads the allowlist and rotation serial from SSM with the AWS CLI before invoking Serverless. It requires full matches of the bootstrap patterns, `^[0-9A-Fa-f.:]{2,45}(,[0-9A-Fa-f.:]{2,45}){0,49}$` and `^[0-9]{1,9}$`, respectively, and refuses missing, unreadable or invalid values with fixed messages only. It passes the validated snapshots through `ALLOWED_SOURCE_IPS` and `ORIGIN_SECRET_ROTATION_SERIAL`, overriding any inherited values. Serverless uses those snapshots rather than re-reading potentially changed parameters. The raw SSM fallbacks in the template support packaging; deploy through the wrapper, not raw Serverless commands. These edge settings are not Lambda environment variables.
+It imports the certificate ARN, hosted zone ID and domain name from the bootstrap exports. It resolves the origin secret by name (`ORIGIN_VERIFY_SECRET_ID`) through a CloudFormation dynamic reference. The execution role comes from bootstrap (`AWS_EXECUTION_ROLE_ARN`). Its outputs are `PublicWebhookUrl`, `DistributionId`, `DistributionDomainName` and `WebhookLambdaFunctionUrl`.
 
-The service imports the certificate ARN, hosted zone ID and domain name from the bootstrap exports. It resolves the origin secret by name (`ORIGIN_VERIFY_SECRET_ID`) through a CloudFormation dynamic reference. The execution role comes from bootstrap (`AWS_EXECUTION_ROLE_ARN`). Its outputs are `PublicWebhookUrl`, `DistributionId`, `DistributionDomainName` and the framework's Function URL output.
+### How a deployment works
 
-`provider.deploymentMethod` is `direct` (CreateStack/UpdateStack, no change sets) and must not be changed. An explicit Deny blocks change-set creation/execution, Cloud Control create/update/delete resource APIs, stack-refactor creation/execution and `ImportStacksToStackSet`, even if another policy later grants them. Ordinary resource import uses change sets; there is no separate ordinary-stack import action. This preserves the `aws:CalledViaLast=cloudformation.amazonaws.com` boundary on create-time CloudFront tagging by excluding alternate paths that could adopt another project's resources.
+`scripts/cfn-template.ts` renders `infra/app.yml`, `scripts/cfn-deploy.ts` updates the existing stack with the result, and `scripts/cfn-gate.ts` decides which changes are allowed. No script creates a stack. In CI the verify job renders placeholders only and checks that template with `cfn-lint`. The deploy job renders the real template, because that template contains the source-IP allowlist.
 
-The deploy role can be assumed only by GitHub OIDC from this repository's `main` branch, with sessions of up to one hour. Its policy allows, briefly:
-- CloudFormation create, update, describe, cancel and continue-rollback on the `wildduck-spam-trainer-prod` stack only, plus template validation. `TagResource` and `UntagResource` apply only to that stack, with `aws:TagKeys` restricted to `Project` and `Service` and a `Null` guard requiring tag keys. It has no `DeleteStack`; the alternate resource-management paths above are explicitly denied.
-- S3 object access under `serverless/wildduck-spam-trainer/prod/` in the artifact bucket, and read access to the bucket's settings.
-- `lambda:*` on the `wildduck-spam-trainer-prod-webhook` function and its versions, `logs:*` on its log group, and `iam:GetRole` / `iam:PassRole` on the execution role only, for Lambda.
+The deployment first reads the allowlist and the rotation serial from SSM, once each. It requires full matches of the bootstrap patterns, `^[0-9A-Fa-f.:]{2,45}(,[0-9A-Fa-f.:]{2,45}){0,49}$` and `^[0-9]{1,9}$`, respectively, and that every allowlist entry is an IP address. It refuses missing, unreadable or invalid values with fixed messages only. No environment variable can replace these values, and they are not Lambda environment variables.
+
+It then compares the rendered template with the live one, creates one change set, reads all of it, and executes exactly that change set only if every change is allowed:
+
+- the Lambda function is modified in place, without a new name;
+- the log group is modified in place, in its retention or tags only;
+- the viewer function is modified in place, in its code or configuration only;
+- the distribution is modified in place, and only the rotation serial in its Comment differs;
+- the Function URL, a permission, the distribution or a DNS record is listed only because CloudFormation re-evaluates an attribute of one of the changed resources above;
+- a published Lambda version leaves the stack but stays in AWS.
+
+Everything else is refused: any new resource, any other removal, any replacement, and any edit of the Function URL, the permissions, the DNS records, or the origin, aliases, certificate or behaviors of the distribution. A change set does not list changed outputs, so the script itself refuses every difference outside the resources and the template's Description. The one exception is the output `WebhookLambdaFunctionQualifiedArn`, which leaves together with the published version. An administrator makes a refused change by hand, after thinking about the public endpoint.
+
+Before it creates the change set, the script also checks that the template names the bucket, the zip and the release version that were asked for.
+
+The script also refuses a wrong AWS account, stack status or stack tag. It stops if something else changes the stack meanwhile, waits for its own update for up to 30 minutes, and fails if CloudFormation rolls it back or if an output with an address of the service changed. A deployment that would change nothing succeeds. Exit code 124 means that the outcome is unknown and the update may still be running: check the stack before anything else. The output names paths, never values, and hides allowlisted addresses and lines of the viewer function's source.
+
+The zip is stored as `serverless/wildduck-spam-trainer/prod/sha256/<sha256>.zip` in the artifact bucket, with its release version and commit in the S3 metadata. A stored zip is never overwritten: if it is already there, the deployment verifies it instead. The same source builds the same zip. Lambda runs the unpublished code; no function version is published.
+
+### Deploying by hand
+
+Install and validate in a shell without AWS credentials, because this runs npm packages:
+
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun run validate      # also builds dist/function.zip
+```
+
+Then, with no CI deployment running, use a shell with administrator AWS credentials. The script runs the real `aws` command, so a shell alias or function that supplies credentials has no effect. Export the four settings that CI uses:
+
+```sh
+export AWS_DEPLOYMENT_BUCKET_NAME="$(gh variable get AWS_DEPLOYMENT_BUCKET_NAME --repo hughescr/wildduck-spam-trainer)"
+export AWS_EXECUTION_ROLE_ARN="$(gh variable get AWS_EXECUTION_ROLE_ARN --repo hughescr/wildduck-spam-trainer)"
+export TRAINING_PROXY_KEY_PARAMETER="$(gh variable get TRAINING_PROXY_KEY_PARAMETER --repo hughescr/wildduck-spam-trainer)"
+export ORIGIN_VERIFY_SECRET_ID="$(gh variable get ORIGIN_VERIFY_SECRET_ID --repo hughescr/wildduck-spam-trainer)"
+```
+
+The deployment itself runs no npm package:
+
+```sh
+bun run deploy:plan   # prints the verdict, deletes the change set, uploads nothing
+bun run deploy
+AWS_REGION=us-west-2 node scripts/verify-deployment.mjs
+```
+
+### Taking over the stack from the Serverless Framework
+
+The live stack was deployed by the Serverless Framework and has not been taken over yet. While it has the output `ServerlessDeploymentBucketName`, `scripts/cfn-deploy.ts` refuses everything except the takeover. The takeover changes no resource. It replaces the template's Description, and drops that output and the export of `WebhookLambdaFunctionUrl`, which nothing in this repository imports (CloudFormation refuses to drop an export that is in use).
+
+An administrator does this once, in order, from a validated checkout of the release that is to follow, in a shell prepared as in [Deploying by hand](#deploying-by-hand). If a step fails, stop there. Do not change the allowlist or the rotation serial until step 7 is done.
+
+**1. Check that no deployment is running.** Repeat this until it prints nothing, and push nothing to `main` before step 7:
+
+```sh
+gh api --paginate 'repos/hughescr/wildduck-spam-trainer/actions/workflows/ci.yml/runs?branch=main&per_page=100' \
+  --jq '.workflow_runs[] | select(.status != "completed") | {id, status, created_at}'
+```
+
+**2. Update the bootstrap stack.** This changes only the policy of the deploy role. It also switches off the old way to deploy, because the role loses `UpdateStack`: neither the workflow on `main` nor a re-run of an old one can put the old template back. The first command only prepares the change; parameters that it does not name keep their values.
+
+```sh
+aws cloudformation deploy --region us-west-2 --tags Project=Email \
+  --stack-name wildduck-spam-trainer-bootstrap --template-file infra/bootstrap.yml \
+  --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset
+```
+
+It prints a `describe-change-set` command that contains the ARN of the change set. Look at that change set. Its only change must be `Modify` of `GitHubDeployRole` with `Replacement` `False`:
+
+```sh
+CHANGE_SET='<the ARN after --change-set-name>'
+aws cloudformation describe-change-set --region us-west-2 --change-set-name "$CHANGE_SET" \
+  --query '[Status, ExecutionStatus, Changes[].ResourceChange.[Action, LogicalResourceId, Replacement]]'
+```
+
+Then execute exactly that change set, wait for the end of the update, and look at the result:
+
+```sh
+aws cloudformation execute-change-set --region us-west-2 --change-set-name "$CHANGE_SET" &&
+aws cloudformation wait stack-update-complete --region us-west-2 --stack-name wildduck-spam-trainer-bootstrap &&
+aws cloudformation describe-stacks --region us-west-2 --stack-name wildduck-spam-trainer-bootstrap \
+  --query 'Stacks[0].[StackStatus, LastUpdatedTime]' --output text
+```
+
+Go on only if the last command prints `UPDATE_COMPLETE` with the time of this update. With an older time, the update had not started yet: repeat the `wait` and `describe-stacks` commands.
+
+Until step 4 has run, deploying the `infra/bootstrap.yml` of `main` in the same way restores the old deployment.
+
+**3. Save the live template, check it and plan the takeover.** The check must report no unexpected difference, and the plan must end with `0 resource change(s).` and `Plan accepted`. The template contains the allowlist, so each block here keeps it in a private directory and deletes it at the end, also after a failure.
+
+```sh
+(
+set -e
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+aws cloudformation get-template --region us-west-2 --stack-name wildduck-spam-trainer-prod \
+  --template-stage Original --query TemplateBody --output json > "$dir/live.json"
+bun run takeover:check "$dir/live.json"
+bun run takeover:plan "$dir/live.json"
+)
+```
+
+If only the plan reports that the viewer function's `FunctionCode` or the distribution's `Comment` differs, SSM holds an allowlist or serial that was never deployed. Set the bootstrap parameter back to the deployed value first, and change it again after step 7.
+
+**4. Take the stack over.** The command repeats the checks on a fresh copy.
+
+```sh
+(
+set -e
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+aws cloudformation get-template --region us-west-2 --stack-name wildduck-spam-trainer-prod \
+  --template-stage Original --query TemplateBody --output json > "$dir/live.json"
+bun run takeover "$dir/live.json"
+)
+```
+
+**5. Store the running zip under its sha256**, so that a rollback can reach it. The taken-over template still names the old key and the digest of the published version. The block checks the zip against that digest before it uploads, never overwrites a stored zip, and ends with a plan that reads the stored one again. It needs the tag of the running release in this clone (`git fetch --tags`), and must end with `Plan accepted`.
+
+```sh
+(
+set -e
+set -o pipefail
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+aws cloudformation get-template --region us-west-2 --stack-name wildduck-spam-trainer-prod \
+  --template-stage Original --query TemplateBody --output json > "$dir/live.json"
+VERSION=$(jq -er '.Resources.WebhookLambdaFunction.Properties.Description | ltrimstr("wildduck-spam-trainer ")' "$dir/live.json")
+COMMIT=$(git rev-parse --verify "$VERSION^{commit}")
+ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+KEY=$(jq -er .Resources.WebhookLambdaFunction.Properties.Code.S3Key "$dir/live.json")
+CHECKSUM=$(jq -er '[.Resources[] | select(.Type == "AWS::Lambda::Version").Properties.CodeSha256]
+  | if length == 1 then .[0] else error("expected exactly one published version") end' "$dir/live.json")
+SHA256=$(printf %s "$CHECKSUM" | base64 -d | xxd -p -c 64)
+STORED="serverless/wildduck-spam-trainer/prod/sha256/$SHA256.zip"
+aws s3api get-object --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" --key "$KEY" \
+  --expected-bucket-owner "$ACCOUNT" "$dir/function.zip" > /dev/null
+echo "$SHA256  $dir/function.zip" | shasum -a 256 -c -
+if aws s3api put-object --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" --key "$STORED" \
+  --body "$dir/function.zip" --if-none-match '*' --checksum-sha256 "$CHECKSUM" \
+  --expected-bucket-owner "$ACCOUNT" --metadata "version=$VERSION,commit=$COMMIT" > /dev/null
+then echo "Stored $STORED"
+else echo 'Not stored. The plan now checks whether the same zip is already there.'
+fi
+bun run deploy:plan --artifact "$SHA256"
+)
+```
+
+**6. Plan a deployment of this checkout.** It must end with `Plan accepted`. The expected changes are the Lambda function, the resources that depend on its ARN, and the published version leaving the stack. If a line says `REFUSED`, do not release: the gate then expects something else than CloudFormation reports.
+
+```sh
+bun run deploy:plan
+```
+
+**7. Release.** Go back to a shell without AWS credentials, because preparing a release runs npm packages. Follow [Branches and releases](#branches-and-releases). The push to `main` deploys once, for the first time with the deploy role's new policy. That deployment also drops the stack's published version and the output `WebhookLambdaFunctionQualifiedArn`; the version itself stays in AWS.
+
+**8. Delete the old deployment's GitHub secret.** If nothing else uses the access key, revoke it in the Serverless dashboard too.
+
+```sh
+gh secret delete SERVERLESS_ACCESS_KEY --repo hughescr/wildduck-spam-trainer
+```
+
+### Deploy role
+
+The deploy role can be assumed only by GitHub OIDC from this repository's `main` branch, with sessions of up to one hour. It can update the resources of the application stack, but cannot create or remove any of them except the two DNS records, because Route 53 has a single permission for all record changes. Its policy allows, briefly:
+- CloudFormation: change sets, describe, cancel and continue-rollback on the `wildduck-spam-trainer-prod` stack only. It can create a change set only if the request declares its resource types (`--resource-types`) and all of them are types of the application; `RESOURCE_TYPES` in `scripts/cfn-template.ts` holds the same list. `TagResource` and `UntagResource` apply only to that stack and to change sets named `deploy-*`, with `aws:TagKeys` restricted to `Project`, `Service` and `STAGE` and a `Null` guard requiring tag keys.
+- S3: reading and storing objects under `serverless/wildduck-spam-trainer/prod/` in the artifact bucket, and listing that bucket. It cannot delete objects.
+- `lambda:*` on the `wildduck-spam-trainer-prod-webhook` function and its versions, `logs:*` on its log group, and `iam:GetRole` / `iam:PassRole` on the execution role only, for Lambda. An explicit Deny takes out creating and deleting the function, its Function URL, its permissions and its log group.
 - Read access to the two edge SSM parameters and to the origin secret, because CloudFormation resolves the dynamic reference with the role's credentials.
-- CloudFront: creating distributions and functions only with the tags `Project=Email` and `Service=wildduck-spam-trainer`; tagging new ones only through CloudFormation; getting, updating, deleting and re-tagging only distributions tagged `Service=wildduck-spam-trainer`; managing and testing only the `wildduck-spam-trainer-prod-viewer-request` function. There are no origin-request-policy management permissions.
+- CloudFront: getting, updating and re-tagging only distributions already tagged `Service=wildduck-spam-trainer`; updating, publishing and testing only the `wildduck-spam-trainer-prod-viewer-request` function. There are no origin-request-policy management permissions.
 - Resource-provider reads: CloudFront `ListDistributions` / `ListFunctions` and Logs `DescribeIndexPolicies` / `DescribeResourcePolicies` require `Resource: '*'` and are limited to calls through CloudFormation. Distribution-handler `GetConnectionGroup` / `GetVpcOrigin` reads are limited to those resource types in this account and calls through CloudFormation. These permissions add no mutation rights for those optional distribution features. The existing function/log-group scopes cover the Lambda URL, Lambda permission and remaining Logs handler reads.
 - Route 53: record changes in the `rungie.com` hosted zone limited to A and AAAA records for the public domain name, read access to that zone and change status, and `ListHostedZones` on `*` as required by the RecordSet handler.
 
+An explicit Deny also blocks `CreateStack`, `UpdateStack` and `DeleteStack`, the Cloud Control create/update/delete resource APIs, stack-refactor creation/execution and `ImportStacksToStackSet`, even if another policy grants them. Another one blocks a change set that names resources to import (`cloudformation:ImportResourceTypes`). That condition key does not cover the change set option `ImportExistingResources`, for which IAM has no condition key; the deployment script never uses that option. The declared resource types limit what the role could import with it to the types of the application. Of those it could not adopt another project's distribution, because it has no permission on a distribution that does not already carry this service's tag.
+
 Treat the deploy role as sensitive: it can change the edge configuration and read the origin secret. Anyone who can write to `main` controls the deployed edge function code, including its allowlist enforcement. A principal with `ssm:PutParameter` on the allowlist parameter can change the list used by the next deploy; this ability is not exclusive to administrators updating bootstrap. The deploy role itself can only read that parameter.
 
-All taggable AWS resources carry `Project=Email` (billing) and `Service=wildduck-spam-trainer`. The bootstrap deploy command also passes `--tags Project=Email`, and the Serverless stack applies both tags through `stackTags` and `tags`. The certificate custom resource has no verified tag support, and DNS records support no tags. The deploy role's CloudFront update and delete permissions match on the `Service` tag, so do not change it.
+All taggable AWS resources carry `Project=Email` (billing) and `Service=wildduck-spam-trainer`. The bootstrap deploy command also passes `--tags Project=Email`, and the application stack itself has the tags `Project`, `Service` and `STAGE=prod`, which every deployment repeats unchanged. The certificate custom resource has no verified tag support, and DNS records support no tags. The deploy role's CloudFront update permission matches on the `Service` tag, so do not change it.
 
 Permission and lifecycle references: [CloudFormation SAR](https://docs.aws.amazon.com/service-authorization/latest/reference/list_cloudformation.html), [Cloud Control SAR](https://docs.aws.amazon.com/service-authorization/latest/reference/list_cloudcontrol.html), [CloudFront SAR](https://docs.aws.amazon.com/service-authorization/latest/reference/list_cloudfront.html), [Logs SAR](https://docs.aws.amazon.com/service-authorization/latest/reference/list_logs.html), [Route 53 SAR](https://docs.aws.amazon.com/service-authorization/latest/reference/list_route53.html), [public us-west-2 resource-provider schemas](https://schema.cloudformation.us-west-2.amazonaws.com/CloudformationSchema.zip), [managed origin request policies](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-origin-request-policies.html), [origin custom-header precedence](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/add-origin-custom-headers.html), [isolated function testing](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/test-function.html), and [RetainExceptOnCreate](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-attribute-deletionpolicy.html).
+
+### First setup
 
 **Required AWS exports**, from existing stacks in us-west-2: `GitHubOIDCProvider-Arn` and `CertificateAccepterLambda-Arn`.
 
@@ -200,7 +369,6 @@ Permission and lifecycle references: [CloudFormation SAR](https://docs.aws.amazo
 
 | Kind | Name | Value |
 |---|---|---|
-| secret | `SERVERLESS_ACCESS_KEY` | Serverless Framework access key (`gh secret set SERVERLESS_ACCESS_KEY` prompts for it) |
 | variable | `AWS_DEPLOY_ROLE_ARN` | bootstrap output `GitHubDeployRoleArn` |
 | variable | `AWS_DEPLOYMENT_BUCKET_NAME` | bootstrap output `ArtifactBucketName` |
 | variable | `AWS_EXECUTION_ROLE_ARN` | bootstrap output `ExecutionRoleArn` |
@@ -208,7 +376,7 @@ Permission and lifecycle references: [CloudFormation SAR](https://docs.aws.amazo
 | variable | `ORIGIN_VERIFY_SECRET_ID` | exactly `wildduck-spam-trainer/prod/origin-verify-key` |
 | variable | `DEPLOY_ENABLED` | `true`, set last |
 
-Both CI and `scripts/deploy.sh` refuse any other parameter or secret name.
+Both CI and `scripts/cfn-deploy.ts` refuse any other parameter or secret name. No GitHub secret is needed.
 
 Perform these steps in order.
 
@@ -219,7 +387,7 @@ REPO_ID="$(gh api repos/hughescr/wildduck-spam-trainer --jq .id)"
 gh api repos/hughescr/wildduck-spam-trainer/actions/oidc/customization/sub
 ```
 
-**2. Deploy bootstrap once.** An administrator deploys the bootstrap stack. Nothing in CI modifies it afterwards; the administrator updates it only for the parameters described in [Source-IP allowlist](#source-ip-allowlist) and [Origin secret rotation](#origin-secret-rotation).
+**2. Deploy bootstrap.** An administrator deploys the bootstrap stack. Nothing in CI modifies it afterwards; the administrator updates it when `infra/bootstrap.yml` changes, and for the parameters described in [Source-IP allowlist](#source-ip-allowlist) and [Origin secret rotation](#origin-secret-rotation).
 
 ```sh
 aws cloudformation deploy --region us-west-2 --tags Project=Email \
@@ -239,13 +407,13 @@ Its outputs are `CertificateArn`, `HostedZoneId`, `PublicDomainName` (these thre
 
 **3. Install the training key.** See [Training key](#training-key) below. Until the key exists, `/readyz` and webhook requests answer 503.
 
-**4. Set the GitHub secret and variables** from the table above, with `DEPLOY_ENABLED=true` last.
+**4. Create the application stack.** Only needed if `wildduck-spam-trainer-prod` does not exist. This is an administrator's manual task: the scripts and CI only update that stack, and the deploy role cannot create its resources. There is no ready-made command for it. The administrator stores the zip as described in [How a deployment works](#how-a-deployment-works), replaces every `<<Name>>` in `infra/app.yml` with its real value, and creates the stack in us-west-2 with the tags `Project=Email`, `Service=wildduck-spam-trainer` and `STAGE=prod`, which later deployments require. The filled-in template contains the allowlist, so keep it private.
 
-**5. Release to `main`.** Follow [Branches and releases](#branches-and-releases); the first release is `minor`, giving 0.1.0. The push to `main` makes CI deploy the verified artifact. One deploy creates the Lambda, Function URL, CloudFront function, distribution and DNS records. The distribution can take several minutes to deploy, and DNS can take longer to resolve.
+**5. Set the GitHub variables** from the table above, with `DEPLOY_ENABLED=true` last. Then release to `main` as in [Branches and releases](#branches-and-releases). The push to `main` makes CI deploy the verified artifact.
 
 **6. Verify.** Post-deploy verification (`scripts/verify-deployment.mjs`) runs in CI after the deploy. It checks:
 - the live configuration: runtime, arm64, memory floor, 25 s timeout, reserved concurrency 5, `AuthType NONE`, release description, name-only environment
-- the stack outputs `PublicWebhookUrl`, `DistributionId` and `DistributionDomainName` exist, and the Function URL output matches the deployed Function URL
+- the stack outputs `PublicWebhookUrl`, `DistributionId`, `DistributionDomainName` and `WebhookLambdaFunctionUrl` exist, and the last one matches the deployed Function URL
 - CloudFront `TestFunction` against the viewer function's **LIVE** stage accepts `POST /hooks/wildduck` for every address in the current SSM allowlist and returns 403 for a non-listed address. These isolated function tests never send a request to Lambda and cannot trigger learning.
 - `GET /healthz` on the public domain returns 200 with exactly the expected service, checked-out version and status, which proves CloudFront → origin header → Lambda. JSON `null`, arrays, primitives and malformed bodies are failed checks, not network errors. It is retried for up to about 10 minutes while DNS and CloudFront propagate.
 - a `POST /hooks/wildduck` from the GitHub runner, which is not allowlisted, is rejected with the edge's 403
@@ -255,7 +423,7 @@ It also logs the `/readyz` status for information. None of these probes can trig
 
 ```sh
 FUNCTION_URL="$(aws cloudformation describe-stacks --region us-west-2 --stack-name wildduck-spam-trainer-prod \
-  --query "Stacks[0].Outputs[?ends_with(OutputKey, 'LambdaFunctionUrl')].OutputValue" --output text)"
+  --query "Stacks[0].Outputs[?OutputKey == 'WebhookLambdaFunctionUrl'].OutputValue" --output text)"
 curl -sS https://wildduck-spam-training.rungie.com/healthz                    # 200 {"service":…,"status":"ok"}
 curl -sS https://wildduck-spam-training.rungie.com/readyz                     # 200 {"ready":true} once the key is installed
 curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/json' \
@@ -283,8 +451,6 @@ sudo curl -sS "$WILDDUCK_API/webhooks?type=marked.spam" -H @/root/wildduck-admin
 ```
 
 The URL is the clean URL with no query string. WildDuck must run with `webhooks.enabled`. To stop training at any time, remove the webhook with `DELETE $WILDDUCK_API/webhooks/<webhook id>`. See the WildDuck [webhooks](https://docs.wildduck.email/docs/wildduck-api/webhooks/) and [create webhook](https://docs.wildduck.email/docs/wildduck-api/create-webhook/) documentation.
-
-`bun run package` resolves the two SSM parameters, so the bootstrap stack must exist first and the shell needs AWS credentials that can read them. It also needs `ORIGIN_VERIFY_SECRET_ID` set (`serverless.yml` has no default for it) and a Serverless Framework login or access key. `bun run deploy` refuses missing settings, unexpected names, a missing build artifact, failed SSM reads and SSM values that do not fully match the bootstrap patterns. Never deploy placeholders with raw Serverless commands.
 
 ## Training key
 
@@ -328,12 +494,12 @@ The key must be printable ASCII with no spaces, at least 16 characters. One trai
      --capabilities CAPABILITY_NAMED_IAM \
      --parameter-overrides OriginSecretRotationSerial=2
    ```
-3. Re-run the deploy workflow on `main` (`gh workflow run ci.yml --ref main`). CloudFormation re-resolves a dynamic reference only when the resource itself updates. The Serverless stack reads the serial from SSM at deploy time and carries it into the distribution comment, so a changed serial forces CloudFront to pick up the new `AWSCURRENT` value.
+3. Re-run the deploy workflow on `main` (`gh workflow run ci.yml --ref main`). CloudFormation re-resolves a dynamic reference only when the resource itself updates. The deployment reads the serial from SSM and carries it into the distribution comment, so a changed serial forces CloudFront to pick up the new `AWSCURRENT` value.
 4. The old value stops being accepted after the following rotation, when it drops out of `AWSPREVIOUS`.
 
 ## Source-IP allowlist
 
-The allowlist is initialized by the bootstrap parameter `AllowedSourceIps`. It is a comma-separated list of exact IPv4/IPv6 addresses, with no spaces and no CIDR, defaulting to `54.71.178.94,2600:1f14:e8d:b300:9114:71e8:b97:39c`. Its `AllowedPattern` permits only hex digits, dots, colons and commas. The bootstrap stack stores it in the SSM parameter `/wildduck-spam-trainer/prod/allowed-source-ips` with the same pattern. Before deployment, `scripts/deploy.sh` independently validates the fetched value and pins that validated snapshot for insertion into the function source, so changing the parameter's stored validation metadata cannot enable code injection through this deploy path. The pattern constrains source-code characters, not IP validity; the viewer function ignores invalid addresses, and post-deploy verification fails if an entry is not a valid address or is not accepted.
+The allowlist is initialized by the bootstrap parameter `AllowedSourceIps`. It is a comma-separated list of exact IPv4/IPv6 addresses, with no spaces and no CIDR, defaulting to `54.71.178.94,2600:1f14:e8d:b300:9114:71e8:b97:39c`. Its `AllowedPattern` permits only hex digits, dots, colons and commas. The bootstrap stack stores it in the SSM parameter `/wildduck-spam-trainer/prod/allowed-source-ips` with the same pattern. `scripts/cfn-deploy.ts` independently validates the value that it fetched and inserts exactly that value into the function source, so changing the parameter's stored validation metadata cannot enable code injection through this deploy path. The pattern constrains source-code characters, not IP validity. The viewer function would ignore an invalid address, so the deployment refuses an allowlist with any invalid entry, and post-deploy verification fails if an entry is not a valid address or is not accepted.
 
 An administrator can update the bootstrap parameter as below, but any principal with `ssm:PutParameter` on this parameter can change the list picked up at the next deploy. Anyone who can write to `main` controls the edge function code itself and can change or remove its enforcement. Protect both access paths; CI's deploy role can read but not write the SSM parameter.
 
@@ -345,7 +511,7 @@ An administrator can update the bootstrap parameter as below, but any principal 
      --capabilities CAPABILITY_NAMED_IAM \
      --parameter-overrides "AllowedSourceIps=54.71.178.94,2600:1f14:e8d:b300:9114:71e8:b97:39c,<new address>"
    ```
-2. Re-run the deploy workflow on `main` (`gh workflow run ci.yml --ref main`) so the Serverless stack picks up the new SSM value.
+2. Re-run the deploy workflow on `main` (`gh workflow run ci.yml --ref main`) so the viewer function gets the new SSM value.
 
 The function auto-publishes to the live stage. Add a new address before WildDuck starts using it, and remove an old one only afterwards.
 
@@ -379,12 +545,40 @@ The function auto-publishes to the live stage. Add a new address before WildDuck
 
 ## Rollback
 
-Every deploy publishes a numbered Lambda version, and the versioned artifact bucket keeps previous artifacts.
+The artifact bucket keeps the zip of every deployed release under its sha256. A rollback deploys one of them through the same change set and the same checks as any deployment.
 
-- **Normal rollback.** Revert the offending commit on `main`. CI rebuilds, verifies and deploys the previous behavior. Alternatively, download an earlier verified `lambda` artifact (`gh run download <run-id> -n lambda -D dist`) and run `bun run deploy` with the same environment as CI, from an administrator shell holding the deploy role.
-- **Emergency.** Stop training immediately by deleting the WildDuck webhook, or set the function's reserved concurrency to 0. Then restore a previous published version's code with `aws lambda get-function --function-name wildduck-spam-trainer-prod-webhook:<N> --query Code.Location` followed by `update-function-code`. Follow up with a revert commit so the stack and the code agree again.
-- **Allowlist or rotation changes.** Revert the bootstrap parameter (`AllowedSourceIps` or `OriginSecretRotationSerial`) and re-run the deploy workflow on `main`.
-- **Never use `serverless remove` as rollback.** Removal needs an administrator because the deploy role has no `DeleteStack`. Stack deletion removes the Lambda, Function URL, DNS A/AAAA records and log group, but retains the CloudFront distribution. The public endpoint is down: the DNS records are gone and the retained distribution's origin is deleted. The distribution still claims its custom-domain alias, so a fresh deployment cannot simply recreate the stack with that alias. Retaining the distribution can also prevent its associated viewer function from being deleted; administrative cleanup may be needed to finish stack deletion.
+- **Emergency.** Stop training immediately by deleting the WildDuck webhook, or set the function's reserved concurrency to 0 (`aws lambda put-function-concurrency --region us-west-2 --function-name wildduck-spam-trainer-prod-webhook --reserved-concurrent-executions 0`). A later deployment does not necessarily undo that setting: set it back to 5 yourself.
+- **Return to an earlier zip.** In a shell prepared as in [Deploying by hand](#deploying-by-hand), list the stored zips, oldest first, and read the release version and commit of a candidate:
+
+  ```sh
+  aws s3api list-objects-v2 --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" \
+    --prefix serverless/wildduck-spam-trainer/prod/sha256/ --query 'sort_by(Contents, &LastModified)[].[LastModified, Key]' --output text
+  SHA256='<sha256 of the candidate>'
+  aws s3api head-object --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" \
+    --key "serverless/wildduck-spam-trainer/prod/sha256/$SHA256.zip" --query Metadata
+  ```
+
+  Then plan the rollback, and deploy it if the plan is accepted:
+
+  ```sh
+  bun run deploy:plan --artifact "$SHA256"
+  bun run deploy --artifact "$SHA256"
+  ```
+
+  The script refuses a zip whose bytes do not have that sha256 or that has no release version in its metadata; the function's Description gets that version. The rest of the template comes from the checkout, and the allowlist and serial are the current ones in SSM. If `infra/app.yml` changed since that release, check out the earlier release first, provided that it contains `scripts/cfn-deploy.ts`. `scripts/verify-deployment.mjs` expects the version of its own checkout. The next push to `main` deploys `main` again, so follow up with a revert commit.
+- **Without hurry.** Revert the offending commit on `main`. CI rebuilds, verifies and deploys the previous behavior.
+- **Allowlist.** Set the bootstrap parameter `AllowedSourceIps` back and re-run the deploy workflow on `main`.
+- **Origin secret.** The serial only makes CloudFront read the secret again: an old serial does not bring back an old value. First make the known-good value current again. List the versions, then move `AWSCURRENT` to the version that holds that value, which after one rotation is the one marked `AWSPREVIOUS`:
+
+  ```sh
+  aws secretsmanager list-secret-version-ids --region us-west-2 --secret-id wildduck-spam-trainer/prod/origin-verify-key \
+    --query "Versions[].[VersionId, CreatedDate, join(',', VersionStages)]" --output text
+  aws secretsmanager update-secret-version-stage --region us-west-2 --secret-id wildduck-spam-trainer/prod/origin-verify-key \
+    --version-stage AWSCURRENT --move-to-version-id '<known-good version>' --remove-from-version-id '<version marked AWSCURRENT>'
+  ```
+
+  This marks the other version `AWSPREVIOUS`, so the Lambda accepts both values until CloudFront sends the restored one. Then do steps 2 and 3 of [Origin secret rotation](#origin-secret-rotation), with a serial that is higher than the deployed one.
+- **Never delete the stack as a rollback.** Deletion needs an administrator because the deploy role has no `DeleteStack`. Stack deletion removes the Lambda, Function URL, DNS A/AAAA records and log group, but retains the CloudFront distribution. The public endpoint is down: the DNS records are gone and the retained distribution's origin is deleted. The distribution still claims its custom-domain alias, so a fresh deployment cannot simply recreate the stack with that alias. Retaining the distribution can also prevent its associated viewer function from being deleted; administrative cleanup may be needed to finish stack deletion.
 
 The distribution has `DeletionPolicy: RetainExceptOnCreate` and `UpdateReplacePolicy: Retain`. If the stack operation that initially creates it rolls back (including a failed first deploy), CloudFormation deletes that newly created distribution rather than orphaning it and leaving its alias claimed. Newly created DNS records are also removed on that rollback. Once creation succeeds, later stack deletion or removal of the distribution from the template retains it; replacement retains the old distribution. Normal update rollback restores prior configuration rather than intentionally deleting a successfully created distribution. Retention is not a backup of a working endpoint or its DNS.
 

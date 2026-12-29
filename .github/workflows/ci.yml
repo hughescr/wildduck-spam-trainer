@@ -13,16 +13,32 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      zip-sha256: ${{ steps.digest.outputs.zip }}
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
       - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run validate
+      # This job has no AWS access, and the real template contains the source-IP allowlist. So it
+      # renders placeholders only, and the deploy job renders the real template.
+      - name: Render the CloudFormation template with placeholders
+        run: bun run package
+      # W6001: the PublicWebhookUrl output repeats an imported value on purpose; the live verification reads it.
+      - name: Lint the CloudFormation template
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cfn-lint"
+          "$RUNNER_TEMP/cfn-lint/bin/pip" install --quiet --disable-pip-version-check cfn-lint
+          "$RUNNER_TEMP/cfn-lint/bin/cfn-lint" --regions us-west-2 --ignore-checks W6001 -- dist/template.json
+      # The deploy job accepts only a zip with this digest.
+      - name: Record the digest of the zip
+        id: digest
+        run: echo "zip=$(sha256sum dist/function.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
           name: lambda
@@ -46,12 +62,10 @@ jobs:
           EXECUTION_ROLE: ${{ vars.AWS_EXECUTION_ROLE_ARN }}
           TRAINING_PROXY_KEY_PARAMETER: ${{ vars.TRAINING_PROXY_KEY_PARAMETER }}
           ORIGIN_VERIFY_SECRET_ID: ${{ vars.ORIGIN_VERIFY_SECRET_ID }}
-          ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
         run: |
           test -n "$ROLE"
           test -n "$BUCKET"
           test -n "$EXECUTION_ROLE"
-          test -n "$ACCESS_KEY"
           test "$TRAINING_PROXY_KEY_PARAMETER" = /wildduck-spam-trainer/prod/training-proxy-key
           test "$ORIGIN_VERIFY_SECRET_ID" = wildduck-spam-trainer/prod/origin-verify-key
 
@@ -59,8 +73,8 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
     needs: [verify, deployment-status]
     runs-on: ubuntu-latest
-    # A first deploy creates the CloudFront distribution and verification waits up to 10 minutes for DNS.
-    timeout-minutes: 40
+    # The change set may take 5 minutes, the update 30 (CloudFront rolls out slowly) and the health check 10.
+    timeout-minutes: 50
     concurrency:
       group: production-deployment
       cancel-in-progress: false
@@ -71,11 +85,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
-      - run: bun install --frozen-lockfile --ignore-scripts
+      # Dependencies are not installed: no npm package runs in the job that holds AWS credentials.
       - uses: actions/download-artifact@v8
         with:
           name: lambda
@@ -86,13 +100,13 @@ jobs:
           aws-region: us-west-2
           role-session-name: deploy-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Deploy verified artifact
-        run: bun run deploy
+        run: bun --no-install scripts/cfn-deploy.ts --zip dist/function.zip --zip-sha256 "$ZIP_SHA256"
         env:
+          ZIP_SHA256: ${{ needs.verify.outputs.zip-sha256 }}
           AWS_DEPLOYMENT_BUCKET_NAME: ${{ vars.AWS_DEPLOYMENT_BUCKET_NAME }}
           AWS_EXECUTION_ROLE_ARN: ${{ vars.AWS_EXECUTION_ROLE_ARN }}
           TRAINING_PROXY_KEY_PARAMETER: ${{ vars.TRAINING_PROXY_KEY_PARAMETER }}
           ORIGIN_VERIFY_SECRET_ID: ${{ vars.ORIGIN_VERIFY_SECRET_ID }}
-          SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
       - name: Verify deployment (never triggers learning)
         run: node scripts/verify-deployment.mjs
         env:

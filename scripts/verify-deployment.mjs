@@ -13,7 +13,7 @@ const STACK_NAME = 'wildduck-spam-trainer-prod';
 const WEBHOOK_PATH = '/hooks/wildduck';
 const FORBIDDEN_BODY = '{"error":"forbidden"}';
 const PROBE_BODY = JSON.stringify({ ev: 'deployment.probe' });
-// A first deploy creates the distribution and DNS records; they can take minutes to resolve.
+// CloudFront changes, and DNS records after the stack is created, can take minutes to take effect.
 const HEALTH_WAIT_MS = 10 * 60_000;
 const HEALTH_RETRY_MS = 15_000;
 const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
@@ -44,7 +44,7 @@ check(concurrency.ReservedConcurrentExecutions === 5, 'Expected reserved concurr
 const urlConfig = aws('lambda', 'get-function-url-config', '--function-name', FUNCTION_NAME);
 check(urlConfig.AuthType === 'NONE', 'Expected public Function URL authentication mode');
 
-// 2. Public and direct URLs come from the Serverless stack outputs.
+// 2. Public and direct URLs come from the application stack's outputs.
 const [stack] = aws('cloudformation', 'describe-stacks', '--stack-name', STACK_NAME).Stacks;
 const outputs = new Map((stack.Outputs ?? []).map(output => [output.OutputKey, output.OutputValue]));
 for (const name of ['PublicWebhookUrl', 'DistributionId', 'DistributionDomainName']) {
@@ -53,10 +53,8 @@ for (const name of ['PublicWebhookUrl', 'DistributionId', 'DistributionDomainNam
 const publicWebhookUrl = new URL(outputs.get('PublicWebhookUrl'));
 check(publicWebhookUrl.protocol === 'https:' && publicWebhookUrl.pathname === WEBHOOK_PATH, 'PublicWebhookUrl must be the https webhook URL');
 const publicBaseUrl = publicWebhookUrl.origin;
-// The framework names its Function URL output "<FunctionName>LambdaFunctionUrl".
-const functionUrlKeys = [...outputs.keys()].filter(key => key.endsWith('LambdaFunctionUrl'));
-check(functionUrlKeys.length === 1, 'Expected exactly one Function URL stack output');
-const functionUrl = outputs.get(functionUrlKeys[0]);
+const functionUrl = outputs.get('WebhookLambdaFunctionUrl');
+check(functionUrl, 'Stack output WebhookLambdaFunctionUrl is missing');
 check(functionUrl === urlConfig.FunctionUrl, 'The Function URL output must match the deployed Function URL');
 
 // TestFunction evaluates LIVE code in isolation; it never forwards a request to Lambda.
