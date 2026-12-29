@@ -53,11 +53,8 @@ function leavesNameAlone(detail: JsonObject): boolean {
 
 /** Why this change is not allowed, or undefined when it is one of the few that are. `isAccepted` tells whether another resource is changed, by an allowed change. */
 function refusalOf(change: JsonObject, isAccepted: (id: string) => boolean): string | undefined {
-    const { Action: action, LogicalResourceId: id, ResourceType: type } = change;
+    const { LogicalResourceId: id } = change;
     const details = detailsOf(change);
-    if (type === 'AWS::Lambda::Version') {
-        return action === 'Remove' && change.PolicyAction === 'Retain' ? undefined : 'a published version may only leave the stack, with policy action Retain';
-    }
     if (id === FUNCTION_ID) {
         return modifies(change, 'AWS::Lambda::Function', 'False') && details.length > 0 && details.every(leavesNameAlone)
             ? undefined
@@ -95,11 +92,11 @@ function refusalOf(change: JsonObject, isAccepted: (id: string) => boolean): str
 /**
  * Judges the complete list of changes, one verdict each. Allowed: modifying the function in
  * place, modifying the retention or tags of its log group, modifying the viewer function's code
- * or configuration in place, modifying the distribution in place, re-evaluations that these
- * cause in DEPENDENTS, and removing a published version that is retained. Everything else is
- * refused, whatever it is; with `noResourceChanges` every change is.
+ * or configuration in place, modifying the distribution in place, and re-evaluations that these
+ * cause in DEPENDENTS. Everything else is refused, whatever it is, and so is the removal of any
+ * resource.
  */
-export function gate(changes: readonly unknown[], noResourceChanges: boolean): Verdict[] {
+export function gate(changes: readonly unknown[]): Verdict[] {
     const records = changes.map(recordOf);
     // The causes in DEPENDENTS form no cycle, so this ends.
     const isAccepted = (id: string): boolean => {
@@ -111,7 +108,7 @@ export function gate(changes: readonly unknown[], noResourceChanges: boolean): V
         if (change === undefined) { return { summary: 'an entry of the change set', refusal: 'not a resource change record' }; }
         const text = (value: unknown): string => typeof value === 'string' ? value : '?';
         const summary = [text(change.Action), text(change.LogicalResourceId), text(change.ResourceType), `Replacement=${text(change.Replacement)}`, `PolicyAction=${text(change.PolicyAction)}`].join(' ');
-        const refusal = noResourceChanges ? 'no resource may change in the takeover' : refusalOf(change, isAccepted);
+        const refusal = refusalOf(change, isAccepted);
         return refusal === undefined ? { summary } : { summary, refusal };
     });
 }

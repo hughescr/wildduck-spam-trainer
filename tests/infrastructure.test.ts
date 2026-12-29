@@ -279,8 +279,9 @@ describe('IAM', () => {
         expect(iam).toEqual({ Sid: 'ExecutionRoleOnly', Effect: 'Allow', Action: ['iam:GetRole', 'iam:PassRole'], Resource: { 'Fn::GetAtt': ['ExecutionRole', 'Arn'] }, Condition: { StringEqualsIfExists: { 'iam:PassedToService': 'lambda.amazonaws.com' } } });
     });
 
-    test('a change set may work with exactly the resource types of the application and the published version', () => {
-        // The published version is only in the stack that the Serverless Framework deployed.
+    test('a change set may declare exactly the resource types of the application, and AWS::Lambda::Version', () => {
+        // The stack has no resource of the last type, and the deploy gate refuses every change to one.
+        expect(Object.values(app.Resources).map(entry => entry.Type)).not.toContain('AWS::Lambda::Version');
         expect(RESOURCE_TYPES).toEqual([...new Set([...Object.values(app.Resources).map(entry => entry.Type), 'AWS::Lambda::Version'])].sort());
     });
 
@@ -507,7 +508,7 @@ describe('CI workflow', () => {
 });
 
 describe('no secret material anywhere in configuration', () => {
-    const files = ['infra/app.yml', 'infra/bootstrap.yml', '.github/workflows/ci.yml', '.env.example', 'scripts/cfn-template.ts', 'scripts/cfn-deploy.ts', 'scripts/cfn-gate.ts', 'scripts/cfn-equivalence.ts', 'scripts/verify-deployment.mjs', 'tests/fixtures/live-template.json'];
+    const files = ['infra/app.yml', 'infra/bootstrap.yml', '.github/workflows/ci.yml', '.env.example', 'scripts/cfn-template.ts', 'scripts/cfn-deploy.ts', 'scripts/cfn-gate.ts', 'scripts/verify-deployment.mjs', 'tests/fixtures/app-template.json'];
 
     test('templates and workflows contain no secret values or long opaque tokens', async () => {
         for (const file of files) {

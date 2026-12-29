@@ -4,7 +4,6 @@
  *
  *   bun scripts/cfn-deploy.ts [--plan]                       deploy dist/function.zip with the current settings
  *   bun scripts/cfn-deploy.ts --artifact SHA256 [--plan]     deploy an earlier zip from the artifact bucket (rollback)
- *   bun scripts/cfn-deploy.ts --takeover LIVE.json [--plan]  take over the stack from the Serverless Framework
  *   bun scripts/cfn-deploy.ts --zip FILE --zip-sha256 HEX [--plan]
  *                                                            deploy exactly this zip (CI)
  *
@@ -22,7 +21,6 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { compareTemplates, LEGACY_OUTPUT, readLiveTemplate, renderTakeover, VERSION_OUTPUT } from './cfn-equivalence';
 import { gate, LOG_GROUP_EDITS, VIEWER_FUNCTION_EDITS } from './cfn-gate';
 import { artifactKey, at, DEFAULT_ZIP, differences, DISTRIBUTION_ID, EDGE_SETTINGS, type EdgeSettings, FUNCTION_ID, isEdgeSetting, isObject, isVersion, type JsonObject, packageVersion, readSettings, REGION, type Release, render, RESOURCE_TYPES, serialize, type Settings, sha256Hex, STACK_NAME, STACK_TAGS, targetOf, type Template, VIEWER_FUNCTION_ID } from './cfn-template';
 
@@ -71,7 +69,6 @@ interface Plan {
     /** What the command line asks for. The template must run exactly this. */
     release: Release;
     settings: Settings;
-    takeover: boolean;
     /** New code: the zip to upload. */
     zip?: { path: string; sha256: string };
     /** An earlier zip: what its metadata says about it. */
@@ -121,8 +118,6 @@ async function describeStack(rt: Runtime, name: string): Promise<JsonObject> {
 interface Live {
     id: string;
     outputs: JsonObject;
-    /** Whether the Serverless Framework still owns the stack. */
-    legacy: boolean;
     template: JsonObject;
     /** Everything that another update of the stack would change. */
     state: JsonObject;
@@ -148,7 +143,7 @@ async function readLive(rt: Session, account: string, nameOrId: string): Promise
     if (!isObject(template)) { throw new Stop('get-template did not return a JSON template'); }
     concealTemplate(rt, template);
     const state = { StackStatus: stack.StackStatus, LastUpdatedTime: stack.LastUpdatedTime, Tags: tagMap(stack.Tags), Outputs: outputs, Template: template };
-    return { id, outputs, legacy: LEGACY_OUTPUT in outputs, template, state };
+    return { id, outputs, template, state };
 }
 
 const omit = (value: unknown, names: readonly string[]): unknown => isObject(value) ? Object.fromEntries(Object.entries(value).filter(([name]) => !names.includes(name))) : value;
@@ -170,35 +165,23 @@ function fixedPart(id: string, resource: unknown): unknown {
 
 /**
  * Compares the template with the stack's current one, independently of the change set, which does
- * not say what an edit in DistributionConfig is and does not list changed outputs. A takeover may
- * differ only as compareTemplates allows. Otherwise this refuses a new resource, the removal of
- * any but a retained published version, every edit of what fixedPart returns, and every
- * difference outside the resources and the template's Description, except that VERSION_OUTPUT
- * leaves with the published version. Returns whether any resource differs.
+ * not say what an edit in DistributionConfig is and does not list changed outputs. Refuses a new
+ * resource, the removal of any resource, every edit of what fixedPart returns, and every
+ * difference outside the resources and the template's Description. Returns whether any resource
+ * differs.
  */
-function checkAgainstLive(live: JsonObject, template: Template, takeover: boolean): boolean {
-    if (takeover) {
-        const unexpected = compareTemplates(live, template).differences;
-        if (unexpected.length > 0) { throw new Stop(`the saved template is out of date, and the takeover would change the live stack:\n  ${unexpected.join('\n  ')}`); }
-        return false;
-    }
+function checkAgainstLive(live: JsonObject, template: Template): boolean {
     const { Resources: current } = live;
     if (!isObject(current)) { throw new Stop('the live template has no resources'); }
-    let versionLeaves = false;
     for (const id of new Set([...Object.keys(current), ...Object.keys(template.Resources)])) {
         const [before, after] = [current[id], template.Resources[id]];
         if (before === undefined) { throw new Stop(`the template adds ${id}, and no deployment may create a resource`); }
-        if (after === undefined) {
-            if (at(before, 'Type') !== 'AWS::Lambda::Version' || at(before, 'DeletionPolicy') !== 'Retain') { throw new Stop(`the template removes ${id}, and no deployment may remove a resource`); }
-            versionLeaves = true;
-            continue;
-        }
+        if (after === undefined) { throw new Stop(`the template removes ${id}, and no deployment may remove a resource`); }
         const refused = differences(fixedPart(id, before), fixedPart(id, after), id);
         if (refused.length > 0) { throw new Stop(`the template edits what no deployment may change: ${refused.join('; ')}`); }
     }
     const outside = (whole: JsonObject): JsonObject => ({ ...whole, Description: null, Resources: null });
-    const Outputs = versionLeaves && !(VERSION_OUTPUT in template.Outputs) ? omit(live.Outputs, [VERSION_OUTPUT]) : live.Outputs;
-    const others = differences(outside({ ...live, Outputs }), outside(template));
+    const others = differences(outside(live), outside(template));
     if (others.length > 0) { throw new Stop(`the template changes more than its resources and Description: ${others.join('; ')}`); }
     return differences(current, template.Resources).length > 0;
 }
@@ -300,9 +283,7 @@ async function deploy(rt: Session, plan: Plan, planOnly: boolean, scratch: strin
     const stack = await readLive(rt, target.account, STACK_NAME);
     // Not before readLive, which hides the allowlist that is live now: the metadata may hold what SSM no longer does.
     if (plan.stored) { rt.out(`Artifact: version ${plan.stored.version}, commit ${plan.stored.commit}`); }
-    if (stack.legacy && !plan.takeover) { throw new Stop(`the stack still has the output ${LEGACY_OUTPUT}: take it over from the Serverless Framework first (README, "Taking over the stack from the Serverless Framework")`); }
-    if (plan.takeover) { rt.out('Takeover from the Serverless Framework: no resource may change.'); }
-    const resourcesDiffer = checkAgainstLive(stack.template, plan.template, plan.takeover);
+    const resourcesDiffer = checkAgainstLive(stack.template, plan.template);
 
     const name = `deploy-${randomUUID()}`;
     // Named, not by the ARN in the answer, so that it also works when that answer was lost.
@@ -336,12 +317,11 @@ async function deploy(rt: Session, plan: Plan, planOnly: boolean, scratch: strin
         const changes = await readChangeSet(rt, stack.id, changeSet);
         if (changes === undefined) {
             if (resourcesDiffer) { throw new Stop('CloudFormation reports nothing to change, but the template changes a resource'); }
-            if (stack.legacy) { throw new Stop(`CloudFormation reports nothing to change, but the stack still has the output ${LEGACY_OUTPUT}: it is not taken over`); }
             await refuseConcurrentUpdate();
             await finishUnexecuted('Nothing to change: the stack already matches the template.');
             return;
         }
-        const verdicts = gate(changes, plan.takeover);
+        const verdicts = gate(changes);
         rt.out(`${changes.length} resource change(s).`);
         for (const { summary, refusal } of verdicts) { rt.out(refusal === undefined ? `  ok       ${summary}` : `  REFUSED  ${summary}: ${refusal}`); }
         if (verdicts.some(verdict => verdict.refusal !== undefined)) { throw new Stop('the change set was refused'); }
@@ -370,18 +350,16 @@ async function deploy(rt: Session, plan: Plan, planOnly: boolean, scratch: strin
     const after = outputsOf(await describeStack(rt, stack.id));
     const moved = ADDRESS_OUTPUTS.filter(output => after[output] !== stack.outputs[output]);
     if (moved.length > 0) { throw new Stop(`THE ADDRESS OF THE SERVICE CHANGED: the update completed, but it changed the output(s) ${moved.join(', ')}. The service may be offline: check it now`); }
-    if (LEGACY_OUTPUT in after) { throw new Stop(`the update completed, but the stack still has the output ${LEGACY_OUTPUT}: it is not taken over`); }
     rt.out(`Deployed s3://${target.bucket}/${target.key}`);
 }
 
 /** Renders what the command line asks for; refuses whatever it can before it calls AWS. */
 async function makePlan(rt: Session, argv: readonly string[], scratch: string): Promise<{ plan: Plan; planOnly: boolean }> {
     const { values } = parseArgs({ args: [...argv], options: {
-        plan: { type: 'boolean', default: false }, takeover: { type: 'string' }, artifact: { type: 'string' },
-        zip: { type: 'string' }, 'zip-sha256': { type: 'string' },
+        plan: { type: 'boolean', default: false }, artifact: { type: 'string' }, zip: { type: 'string' }, 'zip-sha256': { type: 'string' },
     } });
-    if ((values.zip === undefined) !== (values['zip-sha256'] === undefined) || [values.zip, values.takeover, values.artifact].filter(value => value !== undefined).length > 1) {
-        throw new Stop('use one of: no option, --artifact, --takeover, or both --zip and --zip-sha256');
+    if ((values.zip === undefined) !== (values['zip-sha256'] === undefined) || (values.zip !== undefined && values.artifact !== undefined)) {
+        throw new Stop('use one of: no option, --artifact, or both --zip and --zip-sha256');
     }
     const settings = readSettings(rt.env);
     /** Reads the edge settings, once, after checking that the credentials are for the right account. */
@@ -392,30 +370,19 @@ async function makePlan(rt: Session, argv: readonly string[], scratch: string): 
         rt.conceal(...allowedSourceIps.split(','));
         return { allowedSourceIps, rotationSerial: await readEdgeSetting(rt, 'rotationSerial') };
     };
-    if (values.takeover !== undefined) {
-        const live = readLiveTemplate(values.takeover);
-        concealTemplate(rt, live);
-        const template = renderTakeover(settings, await readEdge(), live);
-        const unexpected = compareTemplates(live, template).differences;
-        // Another allowlist or serial in SSM than in the live stack is a change too.
-        if (unexpected.length > 0) { throw new Stop(`the takeover would change the stack:\n  ${unexpected.join('\n  ')}`); }
-        // The code that runs now, under its old key.
-        const { key, version } = targetOf(live);
-        return { plan: { template, release: { key, version }, settings, takeover: true }, planOnly: values.plan };
-    }
     if (values.artifact !== undefined) {
         const sha256 = values.artifact;
         if (!/^[0-9a-f]{64}$/u.test(sha256)) { throw new Stop('--artifact needs a sha256 of 64 lower-case hexadecimal digits'); }
         const edge = await readEdge();
         const stored = await verifyStored(rt, { ...settings, sha256 }, scratch);
         const release = { key: artifactKey(sha256), version: stored.version };
-        return { plan: { template: render(settings, edge, release), release, settings, takeover: false, stored }, planOnly: values.plan };
+        return { plan: { template: render(settings, edge, release), release, settings, stored }, planOnly: values.plan };
     }
     const path = values.zip ?? DEFAULT_ZIP;
     const sha256 = sha256Hex(readFileSync(path));
     if (values['zip-sha256'] !== undefined && sha256 !== values['zip-sha256']) { throw new Stop('the zip is not the verified one: its sha256 differs'); }
     const release = { key: artifactKey(sha256), version: rt.release().version };
-    return { plan: { template: render(settings, await readEdge(), release), release, settings, takeover: false, zip: { path, sha256 } }, planOnly: values.plan };
+    return { plan: { template: render(settings, await readEdge(), release), release, settings, zip: { path, sha256 } }, planOnly: values.plan };
 }
 
 /** Wraps a runtime so that its output hides the concealed texts, whatever their letter case. */

@@ -203,10 +203,10 @@ Resources:
                 Effect: Deny
                 Action: [lambda:CreateFunction, lambda:DeleteFunction, lambda:CreateFunctionUrlConfig, lambda:DeleteFunctionUrlConfig, lambda:AddPermission, lambda:RemovePermission, logs:CreateLogGroup, logs:DeleteLogGroup]
                 Resource: '*'
-              # A change set must declare the resource types that it works with, and only types of the
-              # application: these are RESOURCE_TYPES in scripts/cfn-template.ts. CloudFormation fails
-              # a change set that updates another type. ForAllValues alone would also accept a change
-              # set that declares nothing, so Null requires the declaration.
+              # A change set must declare the resource types that it works with, and only these: they are
+              # RESOURCE_TYPES in scripts/cfn-template.ts. CloudFormation fails a change set that
+              # updates another type. ForAllValues alone would also accept a change set that declares
+              # nothing, so Null requires the declaration.
               - Sid: ServiceStackChangeSet
                 Effect: Allow
                 Action: cloudformation:CreateChangeSet

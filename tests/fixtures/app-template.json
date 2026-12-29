@@ -1,6 +1,6 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "The AWS CloudFormation template for this Serverless application",
+  "Description": "wildduck-spam-trainer production service: rendered from infra/app.yml by scripts/cfn-template.ts, deployed by scripts/cfn-deploy.ts",
   "Resources": {
     "WebhookLogGroup": {
       "Type": "AWS::Logs::LogGroup",
@@ -15,7 +15,7 @@
       "Properties": {
         "Code": {
           "S3Bucket": "wildduck-spam-trainer-artifacts-example",
-          "S3Key": "serverless/wildduck-spam-trainer/prod/1767225600000-2026-01-01T00:00:00.000Z/function.zip"
+          "S3Key": "serverless/wildduck-spam-trainer/prod/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.zip"
         },
         "Handler": "handler.handler",
         "Runtime": "nodejs26.x",
@@ -23,7 +23,7 @@
         "MemorySize": 1024,
         "Timeout": 25,
         "Architectures": ["arm64"],
-        "Description": "wildduck-spam-trainer 0.1.2",
+        "Description": "wildduck-spam-trainer 1.2.3",
         "Tags": [{ "Key": "Project", "Value": "Email" }, { "Key": "Service", "Value": "wildduck-spam-trainer" }],
         "Environment": {
           "Variables": {
@@ -35,15 +35,6 @@
         "ReservedConcurrentExecutions": 5
       },
       "DependsOn": ["WebhookLogGroup"]
-    },
-    "WebhookLambdaVersionExample": {
-      "Type": "AWS::Lambda::Version",
-      "DeletionPolicy": "Retain",
-      "Properties": {
-        "FunctionName": { "Ref": "WebhookLambdaFunction" },
-        "CodeSha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-        "Description": "wildduck-spam-trainer 0.1.2"
-      }
     },
     "WebhookLambdaFunctionUrl": {
       "Type": "AWS::Lambda::Url",
@@ -158,19 +149,9 @@
     }
   },
   "Outputs": {
-    "ServerlessDeploymentBucketName": {
-      "Value": "wildduck-spam-trainer-artifacts-example",
-      "Export": { "Name": "sls-wildduck-spam-trainer-prod-ServerlessDeploymentBucketName" }
-    },
-    "WebhookLambdaFunctionQualifiedArn": {
-      "Description": "Current Lambda function version",
-      "Value": { "Ref": "WebhookLambdaVersionExample" },
-      "Export": { "Name": "sls-wildduck-spam-trainer-prod-WebhookLambdaFunctionQualifiedArn" }
-    },
     "WebhookLambdaFunctionUrl": {
       "Description": "Lambda Function URL",
-      "Value": { "Fn::GetAtt": ["WebhookLambdaFunctionUrl", "FunctionUrl"] },
-      "Export": { "Name": "sls-wildduck-spam-trainer-prod-WebhookLambdaFunctionUrl" }
+      "Value": { "Fn::GetAtt": ["WebhookLambdaFunctionUrl", "FunctionUrl"] }
     },
     "PublicWebhookUrl": {
       "Value": { "Fn::Join": ["", ["https://", { "Fn::ImportValue": "wildduck-spam-trainer-prod-PublicDomainName" }, "/hooks/wildduck"]] }

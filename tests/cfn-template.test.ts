@@ -2,7 +2,6 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { compareTemplates, renderTakeover } from '../scripts/cfn-equivalence';
 import { artifactKey, at, differences, EDGE_SETTINGS, edgeSettingsOf, isEdgeSetting, type JsonObject, readSettings, render, renderPlaceholders, serialize, sha256Hex, targetOf, type Template } from '../scripts/cfn-template';
 
 const root = join(import.meta.dir, '..');
@@ -18,35 +17,27 @@ const settings = readSettings(ENV);
 const EDGE = { allowedSourceIps: '192.0.2.10,2001:db8::a11:10', rotationSerial: '1' };
 const SHA = 'a'.repeat(64);
 const release = { key: artifactKey(SHA), version: '1.2.3' };
-const liveFile = join(import.meta.dir, 'fixtures', 'live-template.json');
-type Live = { Description: string; Resources: Record<string, { Type: string; Properties: JsonObject; [key: string]: unknown }>; Outputs: Record<string, JsonObject>; [key: string]: unknown };
-/** A fresh copy of the template that the Serverless Framework deployed (account, bucket name, code key, published version and allowlist replaced). */
-const liveTemplate = () => JSON.parse(readFileSync(liveFile, 'utf8')) as Live;
 const codeOf = (template: JsonObject) => String(at(template, 'Resources', 'ViewerRequestFunction', 'Properties', 'FunctionCode'));
 const functionOf = (template: Template) => template.Resources.WebhookLambdaFunction as { Properties: JsonObject };
 
-test('a normal render holds the live resources with the new code location and version, without a published version or exports', () => {
+/**
+ * The fixture is the complete template of the live stack, with an example account, bucket, zip,
+ * version and allowlist. The deployment refuses most changes to it, and another logical id, type
+ * or name would replace a resource of the public endpoint.
+ */
+test('the render is exactly the known template', () => {
     const template = render(settings, EDGE, release);
-    const expected = Object.fromEntries(Object.entries(liveTemplate().Resources).filter(([, resource]) => resource.Type !== 'AWS::Lambda::Version'));
-    Object.assign((expected.WebhookLambdaFunction as { Properties: JsonObject }).Properties, {
-        Code: { S3Bucket: ENV.AWS_DEPLOYMENT_BUCKET_NAME, S3Key: `serverless/wildduck-spam-trainer/prod/sha256/${SHA}.zip` }, Description: 'wildduck-spam-trainer 1.2.3',
-    });
-    expect(template.Resources).toEqual(expected);
-    expect(Object.keys(template.Outputs).sort()).toEqual(['DistributionDomainName', 'DistributionId', 'PublicWebhookUrl', 'WebhookLambdaFunctionUrl']);
-    for (const [name, output] of Object.entries(template.Outputs)) {
-        expect(output.Value).toEqual(liveTemplate().Outputs[name]?.Value);
-        expect(output).not.toHaveProperty('Export');
-    }
-    expect(serialize(template)).not.toContain('<<');
+    const known = JSON.parse(readFileSync(join(import.meta.dir, 'fixtures', 'app-template.json'), 'utf8')) as Template;
+    expect(template).toEqual(known);
+    // Also in the order of its keys.
+    expect(serialize(template)).toBe(serialize(known));
 });
 
 describe('placeholders', () => {
-    test('the source of the viewer function is byte-identical to the live one with the live allowlist', () => {
-        expect(codeOf(render(settings, EDGE, release))).toBe(codeOf(liveTemplate()));
-        // Another allowlist changes its first line only.
-        const other = codeOf(render(settings, { ...EDGE, allowedSourceIps: '198.51.100.7' }, release));
-        expect(other.split('\n')[0]).toBe('var ALLOWED_SOURCE_IPS = \'198.51.100.7\';');
-        expect(other.slice(other.indexOf('\n'))).toBe(codeOf(liveTemplate()).slice(codeOf(liveTemplate()).indexOf('\n')));
+    test('another allowlist changes only the first line of the viewer function', () => {
+        const [first, ...rest] = codeOf(render(settings, { ...EDGE, allowedSourceIps: '198.51.100.7' }, release)).split('\n');
+        expect(first).toBe('var ALLOWED_SOURCE_IPS = \'198.51.100.7\';');
+        expect(rest).toEqual(codeOf(render(settings, EDGE, release)).split('\n').slice(1));
     });
 
     test('are filled in inside longer strings', () => {
@@ -142,66 +133,18 @@ test('differences are paths, without values', () => {
     expect(differences({ a: 1, b: 2 }, { b: 2, a: 1 })).toEqual([]);
 });
 
-describe('the takeover', () => {
-    test('its template differs from the live one only in what is expected', () => {
-        const live = liveTemplate();
-        const takeover = renderTakeover(settings, EDGE, live);
-        expect(takeover.Resources).toEqual(live.Resources);
-        expect(takeover.Outputs.WebhookLambdaFunctionQualifiedArn).toEqual(live.Outputs.WebhookLambdaFunctionQualifiedArn ?? {});
-        expect(compareTemplates(live, takeover)).toEqual({ differences: [], notes: [
-            'output ServerlessDeploymentBucketName is dropped, with its export', 'output WebhookLambdaFunctionUrl stays, without its export', 'the Description of the template changes',
-        ] });
-    });
-
-    test('the comparison reports every other difference by its path', () => {
-        const different = (edit: (live: Live) => void, edge = EDGE) => {
-            const live = liveTemplate();
-            edit(live);
-            return compareTemplates(live, renderTakeover(settings, edge, live)).differences;
-        };
-        const distribution = (live: Live) => live.Resources.PublicDistribution as Live['Resources'][string];
-        expect(different((live) => { distribution(live).Properties.Tags = []; })).toEqual(['Resources.PublicDistribution.Properties.Tags differs']);
-        expect(different((live) => { delete distribution(live).DeletionPolicy; })).toEqual(['Resources.PublicDistribution.DeletionPolicy is added']);
-        expect(different((live) => { live.Resources.Extra = { Type: 'AWS::SNS::Topic', Properties: {} }; })).toEqual(['Resources.Extra is removed']);
-        expect(different((live) => { live.Outputs.Extra = { Value: 'x' }; })).toEqual(['Outputs.Extra is removed']);
-        expect(different((live) => { live.Parameters = {}; })).toEqual(['Parameters is removed']);
-        // SSM was changed after the last deployment.
-        expect(different(() => undefined, { ...EDGE, allowedSourceIps: '198.51.100.7' })).toEqual(['Resources.ViewerRequestFunction.Properties.FunctionCode differs']);
-        expect(different(() => undefined, { ...EDGE, rotationSerial: '2' })).toEqual(['Resources.PublicDistribution.Properties.DistributionConfig.Comment differs']);
-        expect(() => renderTakeover({ ...settings, bucket: 'other' }, EDGE, liveTemplate())).toThrow('not the bucket of the live template');
-    });
-});
-
-const run = (script: string, args: string[], env: Record<string, string>) => {
-    const result = Bun.spawnSync([process.execPath, '--no-install', join(root, 'scripts', script), ...args], { cwd: scratch, env });
-    return { code: result.exitCode, out: result.stdout.toString(), err: result.stderr.toString() };
-};
-
 test('the render command writes placeholders only, whatever the environment holds', () => {
+    const run = (args: string[], env: Record<string, string>) => {
+        const result = Bun.spawnSync([process.execPath, '--no-install', join(root, 'scripts', 'cfn-template.ts'), ...args], { cwd: scratch, env });
+        return { code: result.exitCode, err: result.stderr.toString() };
+    };
     const zip = join(scratch, 'function.zip');
     const out = join(scratch, 'template.json');
     writeFileSync(zip, 'zip bytes');
     const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { version: string };
     for (const env of [{}, ENV]) {
-        expect(run('cfn-template.ts', ['--zip', zip, '--out', out], env)).toMatchObject({ code: 0, err: '' });
+        expect(run(['--zip', zip, '--out', out], env)).toEqual({ code: 0, err: '' });
         expect(readFileSync(out, 'utf8')).toBe(serialize(renderPlaceholders({ key: artifactKey(sha256Hex('zip bytes')), version })));
     }
-    expect(run('cfn-template.ts', ['--zip', zip], ENV)).toMatchObject({ code: 1, err: 'cfn-template: --out FILE is required\n' });
-});
-
-test('the equivalence command succeeds only without an unexpected difference, and shows no value', () => {
-    const accepted = run('cfn-equivalence.ts', [liveFile], ENV);
-    expect(accepted).toMatchObject({ code: 0, err: '' });
-    expect(accepted.out).toEndWith('No unexpected difference: the takeover changes no resource.\n');
-    const changed = liveTemplate();
-    const { Properties: viewer } = changed.Resources.ViewerRequestFunction as Live['Resources'][string];
-    viewer.FunctionCode = `${String(viewer.FunctionCode)}// 192.0.2.10\n`;
-    const file = join(scratch, 'changed.json');
-    writeFileSync(file, JSON.stringify(changed));
-    expect(run('cfn-equivalence.ts', [file], ENV)).toMatchObject({ code: 1, err: 'DIFFERENT: Resources.ViewerRequestFunction.Properties.FunctionCode differs\n' });
-    writeFileSync(file, '{"FunctionCode": 192.0.2.10');
-    expect(run('cfn-equivalence.ts', [file], ENV)).toEqual({ code: 1, out: '', err: `cfn-equivalence: ${file} cannot be read as JSON\n` });
-    writeFileSync(file, '{"TemplateBody": {}}');
-    expect(run('cfn-equivalence.ts', [file], ENV).err).toContain('is not a template: save the TemplateBody');
-    expect(run('cfn-equivalence.ts', [], ENV)).toMatchObject({ code: 1, err: 'cfn-equivalence: usage: bun scripts/cfn-equivalence.ts LIVE.json\n' });
+    expect(run(['--zip', zip], ENV)).toEqual({ code: 1, err: 'cfn-template: --out FILE is required\n' });
 });

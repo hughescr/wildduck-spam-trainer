@@ -3,7 +3,6 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rm
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { type AwsResult, main } from '../scripts/cfn-deploy';
-import { renderTakeover } from '../scripts/cfn-equivalence';
 import { artifactKey, at, EDGE_SETTINGS, type JsonObject, readSettings, render, RESOURCE_TYPES, serialize, sha256Hex } from '../scripts/cfn-template';
 
 /** scripts/cfn-deploy.ts against a fake AWS CLI and a fake clock: no network, no AWS, no waiting. */
@@ -18,7 +17,7 @@ const ENV: Record<string, string> = {
     TRAINING_PROXY_KEY_PARAMETER: '/wildduck-spam-trainer/prod/training-proxy-key', ORIGIN_VERIFY_SECRET_ID: 'wildduck-spam-trainer/prod/origin-verify-key',
 };
 const SETTINGS = readSettings(ENV);
-/** The edge settings in SSM and in the fixture: documentation addresses. */
+/** The edge settings in SSM: documentation addresses. */
 const EDGE = { allowedSourceIps: '192.0.2.10,2001:db8::a11:10', rotationSerial: '1' };
 const OTHER_IPS = '198.51.100.7,2001:db8::beef';
 /** Parts of every address above, and of lines of the viewer function: none may ever be printed. */
@@ -28,7 +27,6 @@ const STACK_ID = `arn:aws:cloudformation:us-west-2:${ACCOUNT}:stack/wildduck-spa
 const CHANGE_SET = `arn:aws:cloudformation:us-west-2:${ACCOUNT}:changeSet/THIS SET/1`;
 const TAGS = [{ Key: 'STAGE', Value: 'prod' }, { Key: 'Service', Value: 'wildduck-spam-trainer' }, { Key: 'Project', Value: 'Email' }];
 const EMPTY = 'The submitted information didn\'t contain changes. Submit different information to create a change set.';
-const liveFile = join(import.meta.dir, 'fixtures', 'live-template.json');
 
 const zipFile = join(scratch, 'function.zip');
 const ZIP = 'zip bytes';
@@ -46,7 +44,6 @@ const OUTPUTS: Record<string, string> = {
 };
 const outputs = (over: Record<string, string | undefined> = {}) => Object.entries({ ...OUTPUTS, ...over }).filter(([, value]) => value !== undefined).map(([OutputKey, OutputValue]) => ({ OutputKey, OutputValue }));
 const stack = (over: JsonObject = {}): JsonObject => ({ Stacks: [{ StackId: STACK_ID, StackName: 'wildduck-spam-trainer-prod', StackStatus: 'UPDATE_COMPLETE', Tags: TAGS, Outputs: outputs(), ...over }] });
-const legacyStack = stack({ Outputs: outputs({ ServerlessDeploymentBucketName: BUCKET }) });
 
 const direct = (Name: string): JsonObject => ({ Target: { Attribute: 'Properties', Name, RequiresRecreation: 'Never' }, Evaluation: 'Static', ChangeSource: 'DirectModification' });
 const caused = (Name: string, CausingEntity: string): JsonObject => ({ Target: { Attribute: 'Properties', Name }, Evaluation: 'Dynamic', ChangeSource: 'ResourceAttribute', CausingEntity });
@@ -238,7 +235,7 @@ describe('a deployment', () => {
         ['an update in progress', { stack: stack({ StackStatus: 'UPDATE_IN_PROGRESS' }) }, 'the stack is UPDATE_IN_PROGRESS'],
         ['a service role', { stack: stack({ RoleARN: 'arn:aws:iam::111122223333:role/x' }) }, 'service role'],
         ['other tags', { stack: stack({ Tags: [] }) }, 'tags are not the expected ones'],
-        ['the legacy output', { stack: legacyStack }, `${changed}Outputs.ServerlessDeploymentBucketName is added`],
+        ['another output', { stack: stack({ Outputs: outputs({ Extra: 'x' }) }) }, `${changed}Outputs.Extra is added`],
         ['another Function URL', { stack: stack({ Outputs: outputs({ WebhookLambdaFunctionUrl: 'https://new.example/' }) }) }, `${changed}Outputs.WebhookLambdaFunctionUrl differs`],
         ['another template', { template: renderWith({}, '1'.repeat(64)) }, `${changed}Template.Resources.WebhookLambdaFunction.Properties.Code.S3Key differs`],
         ['another allowlist', { template: renderWith({ allowedSourceIps: OTHER_IPS }, OLD_SHA) }, 'Template.Resources.ViewerRequestFunction.Properties.FunctionCode differs'],
@@ -255,7 +252,7 @@ describe('a deployment', () => {
     test('is refused when the change set lists no change although a resource differs', async () => {
         const listsNothing = { 'cloudformation describe-change-set': [changeSet({ Changes: undefined })] };
         expectRefused(await deploy(files(), listsNothing), 'lists no resource change');
-        // Without a difference it is an update of the outputs or the Description only.
+        // Without a difference it is an update of the template's Description only.
         expectDeployed(await deploy(files(), { ...listsNothing, ...upToDate }));
     });
 
@@ -372,7 +369,7 @@ describe('the edge settings', () => {
     });
 
     const refusedFor = async (ssm: Ssm, message: string) => {
-        for (const argv of [files(), [...files(), '--plan'], ['--artifact', ZIP_SHA], ['--takeover', liveFile]]) {
+        for (const argv of [files(), [...files(), '--plan'], ['--artifact', ZIP_SHA]]) {
             const run = await deploy(argv, stored, { ssm });
             expect({ code: run.code, out: run.out, err: run.err }).toEqual({ code: 1, out: '', err: `cfn-deploy: ${message}` });
             expect(run.operations.every(operation => ['get-caller-identity', 'get-parameter'].includes(operation))).toBe(true);
@@ -381,7 +378,9 @@ describe('the edge settings', () => {
 
     test('an allowlist with injection, a malformed value, an entry that is no address, a trailing newline, excess entries or another type is refused without disclosure', async () => {
         for (const allowlist of [
-            'deadbeef', '1.2.3', `${EDGE.allowedSourceIps},deadbeef`, `192.0.2.256,${EDGE.allowedSourceIps}`,'1.2.3.4\';throw 1;//', '1.2.3.4\n', '1.2.3.4\r', '1.2.3.4, 5.6.7.8', '1.2.3.4/32', '', 'a'.repeat(46), Array.from({ length: 51 }, () => '::1').join(','), null, 123, 'UNCONFIGURED']) {
+            'deadbeef', '1.2.3', `${EDGE.allowedSourceIps},deadbeef`, `192.0.2.256,${EDGE.allowedSourceIps}`,
+            '1.2.3.4\';throw 1;//', '1.2.3.4\n', '1.2.3.4\r', '1.2.3.4, 5.6.7.8', '1.2.3.4/32', '', 'a'.repeat(46), Array.from({ length: 51 }, () => '::1').join(','), null, 123, 'UNCONFIGURED',
+        ]) {
             await refusedFor({ allowlist }, 'Invalid or unreadable source-IP allowlist');
         }
     });
@@ -423,20 +422,9 @@ describe('before any change set', () => {
         expectRefusedEarly(await deploy(files(), renamed), `the template removes ${id}2, and no deployment may remove a resource`);
     });
 
-    test('a published version may leave the template only when its deletion policy is Retain', async () => {
-        const version = (DeletionPolicy?: string) => edited((resources) => { resources.WebhookLambdaVersionOld = { Type: 'AWS::Lambda::Version', Properties: {}, ...DeletionPolicy === undefined ? {} : { DeletionPolicy } }; });
-        const change = { Type: 'Resource', ResourceChange: { Action: 'Remove', LogicalResourceId: 'WebhookLambdaVersionOld', ResourceType: 'AWS::Lambda::Version', PolicyAction: 'Retain' } };
-        const run = await deploy(files(), { ...version('Retain'), 'cloudformation describe-change-set': [changeSet({ Changes: [change] })] });
-        expectDeployed(run);
-        expect(run.out).toContain('ok       Remove WebhookLambdaVersionOld AWS::Lambda::Version');
-        for (const policy of [undefined, 'Delete']) { expectRefusedEarly(await deploy(files(), version(policy)), 'the template removes WebhookLambdaVersionOld'); }
-        // The output that names it leaves with it, and only with it.
-        const withOutput = (retained: boolean) => edited((resources, template) => {
-            if (retained) { resources.WebhookLambdaVersionOld = { Type: 'AWS::Lambda::Version', Properties: {}, DeletionPolicy: 'Retain' }; }
-            template.Outputs.WebhookLambdaFunctionQualifiedArn = { Value: { Ref: 'WebhookLambdaVersionOld' } };
-        });
-        expectDeployed(await deploy(files(), { ...withOutput(true), 'cloudformation describe-change-set': [changeSet({ Changes: [change] })] }));
-        expectRefusedEarly(await deploy(files(), withOutput(false)), 'the template changes more than its resources and Description: Outputs.WebhookLambdaFunctionQualifiedArn is removed');
+    test('refuses to remove a published version, even one that would stay in AWS', async () => {
+        const version = edited((resources) => { resources.Version = { Type: 'AWS::Lambda::Version', Properties: {}, DeletionPolicy: 'Retain' }; });
+        expectRefusedEarly(await deploy(files(), version), 'the template removes Version, and no deployment may remove a resource');
     });
 
     test.each<[string, (template: Edited) => void, string]>([
@@ -523,7 +511,7 @@ describe('before any change set', () => {
         ['another key parameter', { TRAINING_PROXY_KEY_PARAMETER: '/other' }, 'Unexpected training proxy key parameter name'],
         ['another origin secret', { ORIGIN_VERIFY_SECRET_ID: 'other' }, 'Unexpected origin verification secret name'],
     ])('refuses %s, without calling AWS', async (_label, over, message) => {
-        for (const argv of [files(), ['--artifact', ZIP_SHA], ['--takeover', liveFile]]) {
+        for (const argv of [files(), ['--artifact', ZIP_SHA]]) {
             const run = await deploy(argv, {}, { env: { ...ENV, ...over } });
             expect(run).toMatchObject({ code: 1, calls: [] });
             expect(run.err).toContain(message);
@@ -533,8 +521,8 @@ describe('before any change set', () => {
     test('refuses incomplete, conflicting, unknown and invalid options', async () => {
         const usage = 'use one of';
         for (const [argv, message] of [
-            [files().slice(0, 2), usage], [files().slice(2), usage], [[...files(), '--artifact', ZIP_SHA], usage], [[...files(), '--takeover', liveFile], usage],
-            [['--artifact', ZIP_SHA, '--takeover', liveFile], usage], [['--unknown'], '--unknown'], [['--template', zipFile], '--template'], [['--artifact', 'latest'], '64 lower-case'],
+            [files().slice(0, 2), usage], [files().slice(2), usage], [[...files(), '--artifact', ZIP_SHA], usage],
+            [['--unknown'], '--unknown'], [['--template', zipFile], '--template'], [['--artifact', 'latest'], '64 lower-case'],
         ] as const) {
             const run = await deploy([...argv]);
             expect(run).toMatchObject({ code: 1, calls: [] });
@@ -619,67 +607,6 @@ describe('following the update', () => {
             expect(run.code).toBe(1);
             expect(run.err).toContain(`THE ADDRESS OF THE SERVICE CHANGED: the update completed, but it changed the output(s) ${name}.`);
         }
-    });
-});
-
-describe('the takeover', () => {
-    const LIVE = JSON.parse(readFileSync(liveFile, 'utf8')) as JsonObject & { Resources: Record<string, { Properties: JsonObject }> };
-    const legacy: Script = { 'cloudformation describe-stacks': [legacyStack], ...live(LIVE) };
-    const noResource = { 'cloudformation describe-change-set': [changeSet({ Changes: [] })] };
-
-    test('everything else is refused until the stack has been taken over, even without a resource change', async () => {
-        for (const argv of [files(), [...files(), '--plan'], ['--artifact', ZIP_SHA]]) {
-            for (const current of [live(LIVE), { ...upToDate, ...noResource }]) {
-                expectRefusedEarly(await deploy(argv, { ...legacy, ...stored, ...current }), 'take it over');
-            }
-        }
-    });
-
-    test('is refused when CloudFormation reports nothing to change while the legacy output exists', async () => {
-        expectRefused(await deploy(['--takeover', liveFile], { ...legacy, ...noChange() }), 'not taken over');
-    });
-
-    test('executes a change set without resource changes and uploads nothing', async () => {
-        const script = { ...legacy, ...noResource, 'cloudformation describe-stacks': [legacyStack, legacyStack, stack()] };
-        const run = await deploy(['--takeover', liveFile], script);
-        expectDeployed(run);
-        expect(run.operations).not.toContain('put-object');
-        expect(run.template).toBe(serialize(renderTakeover(SETTINGS, EDGE, LIVE)));
-        expect((JSON.parse(run.template) as { Resources: JsonObject }).Resources).toEqual(LIVE.Resources);
-        expectAccepted(await deploy(['--takeover', liveFile, '--plan'], script), '\n0 resource change(s).\nPlan accepted; nothing was executed.');
-        const unchanged = await deploy(['--takeover', liveFile], { ...script, 'cloudformation describe-stacks': [legacyStack] });
-        expect(unchanged.code).toBe(1);
-        expect(unchanged.err).toContain('not taken over');
-    });
-
-    test('is refused when the saved live template is out of date', async () => {
-        const outOfDate = 'the saved template is out of date, and the takeover would change the live stack:\n  ';
-        const current = structuredClone(LIVE);
-        (current.Resources.WebhookLogGroup as { Properties: JsonObject }).Properties.RetentionInDays = 7;
-        expectRefusedEarly(await deploy(['--takeover', liveFile], { ...legacy, ...live(current) }), `${outOfDate}Resources.WebhookLogGroup.Properties.RetentionInDays differs`);
-        // Only an output or another part is newer: no change set would list that.
-        for (const [over, path] of [
-            [{ Outputs: { ...LIVE.Outputs as JsonObject, Extra: { Value: 'x' } } }, 'Outputs.Extra is removed'], [{ Outputs: { ...LIVE.Outputs as JsonObject, PublicWebhookUrl: { Value: 'x' } } }, 'Outputs.PublicWebhookUrl'],
-            [{ Parameters: {} }, 'Parameters is removed'],
-        ] as const) {
-            expectRefusedEarly(await deploy(['--takeover', liveFile], { ...legacy, ...noResource, ...live({ ...LIVE, ...over }) }), `${outOfDate}${path}`);
-        }
-    });
-
-    test('is refused when any resource would change, even after the legacy output is gone', async () => {
-        for (const current of [legacyStack, stack()]) {
-            const run = await deploy(['--takeover', liveFile], { ...legacy, 'cloudformation describe-stacks': [current] });
-            expect(run.out).toContain('no resource may change in the takeover');
-            expectRefused(run, 'the change set was refused');
-        }
-    });
-
-    test('is refused when SSM or a setting differs from the live template', async () => {
-        for (const [ssm, path] of [[{ allowlist: OTHER_IPS }, 'ViewerRequestFunction.Properties.FunctionCode'], [{ serial: '2' }, 'PublicDistribution.Properties.DistributionConfig.Comment']] as const) {
-            expectRefusedEarly(await deploy(['--takeover', liveFile], legacy, { ssm }), `the takeover would change the stack:\n  Resources.${path} differs`);
-        }
-        expectRefusedEarly(await deploy(['--takeover', liveFile], legacy, { env: { ...ENV, AWS_DEPLOYMENT_BUCKET_NAME: 'other-bucket' } }), 'not the bucket of the live template');
-        expect((await deploy(['--takeover', join(scratch, 'missing.json')])).calls).toEqual([]);
     });
 });
 

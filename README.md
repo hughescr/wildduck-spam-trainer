@@ -189,10 +189,9 @@ It then compares the rendered template with the live one, creates one change set
 - the log group is modified in place, in its retention or tags only;
 - the viewer function is modified in place, in its code or configuration only;
 - the distribution is modified in place, and only the rotation serial in its Comment differs;
-- the Function URL, a permission, the distribution or a DNS record is listed only because CloudFormation re-evaluates an attribute of one of the changed resources above;
-- a published Lambda version leaves the stack but stays in AWS.
+- the Function URL, a permission, the distribution or a DNS record is listed only because CloudFormation re-evaluates an attribute of one of the changed resources above.
 
-Everything else is refused: any new resource, any other removal, any replacement, and any edit of the Function URL, the permissions, the DNS records, or the origin, aliases, certificate or behaviors of the distribution. A change set does not list changed outputs, so the script itself refuses every difference outside the resources and the template's Description. The one exception is the output `WebhookLambdaFunctionQualifiedArn`, which leaves together with the published version. An administrator makes a refused change by hand, after thinking about the public endpoint.
+Everything else is refused: any new resource, any removal, any replacement, and any edit of the Function URL, the permissions, the DNS records, or the origin, aliases, certificate or behaviors of the distribution. A change set does not list changed outputs, so the script itself refuses every difference outside the resources and the template's Description. An administrator makes a refused change by hand, after thinking about the public endpoint.
 
 Before it creates the change set, the script also checks that the template names the bucket, the zip and the release version that were asked for.
 
@@ -226,126 +225,10 @@ bun run deploy
 AWS_REGION=us-west-2 node scripts/verify-deployment.mjs
 ```
 
-### Taking over the stack from the Serverless Framework
-
-The live stack was deployed by the Serverless Framework and has not been taken over yet. While it has the output `ServerlessDeploymentBucketName`, `scripts/cfn-deploy.ts` refuses everything except the takeover. The takeover changes no resource. It replaces the template's Description, and drops that output and the export of `WebhookLambdaFunctionUrl`, which nothing in this repository imports (CloudFormation refuses to drop an export that is in use).
-
-An administrator does this once, in order, from a validated checkout of the release that is to follow, in a shell prepared as in [Deploying by hand](#deploying-by-hand). If a step fails, stop there. Do not change the allowlist or the rotation serial until step 7 is done.
-
-**1. Check that no deployment is running.** Repeat this until it prints nothing, and push nothing to `main` before step 7:
-
-```sh
-gh api --paginate 'repos/hughescr/wildduck-spam-trainer/actions/workflows/ci.yml/runs?branch=main&per_page=100' \
-  --jq '.workflow_runs[] | select(.status != "completed") | {id, status, created_at}'
-```
-
-**2. Update the bootstrap stack.** This changes only the policy of the deploy role. It also switches off the old way to deploy, because the role loses `UpdateStack`: neither the workflow on `main` nor a re-run of an old one can put the old template back. The first command only prepares the change; parameters that it does not name keep their values.
-
-```sh
-aws cloudformation deploy --region us-west-2 --tags Project=Email \
-  --stack-name wildduck-spam-trainer-bootstrap --template-file infra/bootstrap.yml \
-  --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset
-```
-
-It prints a `describe-change-set` command that contains the ARN of the change set. Look at that change set. Its only change must be `Modify` of `GitHubDeployRole` with `Replacement` `False`:
-
-```sh
-CHANGE_SET='<the ARN after --change-set-name>'
-aws cloudformation describe-change-set --region us-west-2 --change-set-name "$CHANGE_SET" \
-  --query '[Status, ExecutionStatus, Changes[].ResourceChange.[Action, LogicalResourceId, Replacement]]'
-```
-
-Then execute exactly that change set, wait for the end of the update, and look at the result:
-
-```sh
-aws cloudformation execute-change-set --region us-west-2 --change-set-name "$CHANGE_SET" &&
-aws cloudformation wait stack-update-complete --region us-west-2 --stack-name wildduck-spam-trainer-bootstrap &&
-aws cloudformation describe-stacks --region us-west-2 --stack-name wildduck-spam-trainer-bootstrap \
-  --query 'Stacks[0].[StackStatus, LastUpdatedTime]' --output text
-```
-
-Go on only if the last command prints `UPDATE_COMPLETE` with the time of this update. With an older time, the update had not started yet: repeat the `wait` and `describe-stacks` commands.
-
-Until step 4 has run, deploying the `infra/bootstrap.yml` of `main` in the same way restores the old deployment.
-
-**3. Save the live template, check it and plan the takeover.** The check must report no unexpected difference, and the plan must end with `0 resource change(s).` and `Plan accepted`. The template contains the allowlist, so each block here keeps it in a private directory and deletes it at the end, also after a failure.
-
-```sh
-(
-set -e
-dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
-aws cloudformation get-template --region us-west-2 --stack-name wildduck-spam-trainer-prod \
-  --template-stage Original --query TemplateBody --output json > "$dir/live.json"
-bun run takeover:check "$dir/live.json"
-bun run takeover:plan "$dir/live.json"
-)
-```
-
-If only the plan reports that the viewer function's `FunctionCode` or the distribution's `Comment` differs, SSM holds an allowlist or serial that was never deployed. Set the bootstrap parameter back to the deployed value first, and change it again after step 7.
-
-**4. Take the stack over.** The command repeats the checks on a fresh copy.
-
-```sh
-(
-set -e
-dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
-aws cloudformation get-template --region us-west-2 --stack-name wildduck-spam-trainer-prod \
-  --template-stage Original --query TemplateBody --output json > "$dir/live.json"
-bun run takeover "$dir/live.json"
-)
-```
-
-**5. Store the running zip under its sha256**, so that a rollback can reach it. The taken-over template still names the old key and the digest of the published version. The block checks the zip against that digest before it uploads, never overwrites a stored zip, and ends with a plan that reads the stored one again. It needs the tag of the running release in this clone (`git fetch --tags`), and must end with `Plan accepted`.
-
-```sh
-(
-set -e
-set -o pipefail
-dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
-aws cloudformation get-template --region us-west-2 --stack-name wildduck-spam-trainer-prod \
-  --template-stage Original --query TemplateBody --output json > "$dir/live.json"
-VERSION=$(jq -er '.Resources.WebhookLambdaFunction.Properties.Description | ltrimstr("wildduck-spam-trainer ")' "$dir/live.json")
-COMMIT=$(git rev-parse --verify "$VERSION^{commit}")
-ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
-KEY=$(jq -er .Resources.WebhookLambdaFunction.Properties.Code.S3Key "$dir/live.json")
-CHECKSUM=$(jq -er '[.Resources[] | select(.Type == "AWS::Lambda::Version").Properties.CodeSha256]
-  | if length == 1 then .[0] else error("expected exactly one published version") end' "$dir/live.json")
-SHA256=$(printf %s "$CHECKSUM" | base64 -d | xxd -p -c 64)
-STORED="serverless/wildduck-spam-trainer/prod/sha256/$SHA256.zip"
-aws s3api get-object --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" --key "$KEY" \
-  --expected-bucket-owner "$ACCOUNT" "$dir/function.zip" > /dev/null
-echo "$SHA256  $dir/function.zip" | shasum -a 256 -c -
-if aws s3api put-object --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" --key "$STORED" \
-  --body "$dir/function.zip" --if-none-match '*' --checksum-sha256 "$CHECKSUM" \
-  --expected-bucket-owner "$ACCOUNT" --metadata "version=$VERSION,commit=$COMMIT" > /dev/null
-then echo "Stored $STORED"
-else echo 'Not stored. The plan now checks whether the same zip is already there.'
-fi
-bun run deploy:plan --artifact "$SHA256"
-)
-```
-
-**6. Plan a deployment of this checkout.** It must end with `Plan accepted`. The expected changes are the Lambda function, the resources that depend on its ARN, and the published version leaving the stack. If a line says `REFUSED`, do not release: the gate then expects something else than CloudFormation reports.
-
-```sh
-bun run deploy:plan
-```
-
-**7. Release.** Go back to a shell without AWS credentials, because preparing a release runs npm packages. Follow [Branches and releases](#branches-and-releases). The push to `main` deploys once, for the first time with the deploy role's new policy. That deployment also drops the stack's published version and the output `WebhookLambdaFunctionQualifiedArn`; the version itself stays in AWS.
-
-**8. Delete the old deployment's GitHub secret.** If nothing else uses the access key, revoke it in the Serverless dashboard too.
-
-```sh
-gh secret delete SERVERLESS_ACCESS_KEY --repo hughescr/wildduck-spam-trainer
-```
-
 ### Deploy role
 
 The deploy role can be assumed only by GitHub OIDC from this repository's `main` branch, with sessions of up to one hour. It can update the resources of the application stack, but cannot create or remove any of them except the two DNS records, because Route 53 has a single permission for all record changes. Its policy allows, briefly:
-- CloudFormation: change sets, describe, cancel and continue-rollback on the `wildduck-spam-trainer-prod` stack only. It can create a change set only if the request declares its resource types (`--resource-types`) and all of them are types of the application; `RESOURCE_TYPES` in `scripts/cfn-template.ts` holds the same list. `TagResource` and `UntagResource` apply only to that stack and to change sets named `deploy-*`, with `aws:TagKeys` restricted to `Project`, `Service` and `STAGE` and a `Null` guard requiring tag keys.
+- CloudFormation: change sets, describe, cancel and continue-rollback on the `wildduck-spam-trainer-prod` stack only. It can create a change set only if the request declares its resource types (`--resource-types`) and all of them are in a fixed list: the types of the application and `AWS::Lambda::Version`, of which the stack has no resource. `RESOURCE_TYPES` in `scripts/cfn-template.ts` is the same list. `TagResource` and `UntagResource` apply only to that stack and to change sets named `deploy-*`, with `aws:TagKeys` restricted to `Project`, `Service` and `STAGE` and a `Null` guard requiring tag keys.
 - S3: reading and storing objects under `serverless/wildduck-spam-trainer/prod/` in the artifact bucket, and listing that bucket. It cannot delete objects.
 - `lambda:*` on the `wildduck-spam-trainer-prod-webhook` function and its versions, `logs:*` on its log group, and `iam:GetRole` / `iam:PassRole` on the execution role only, for Lambda. An explicit Deny takes out creating and deleting the function, its Function URL, its permissions and its log group.
 - Read access to the two edge SSM parameters and to the origin secret, because CloudFormation resolves the dynamic reference with the role's credentials.
@@ -353,7 +236,7 @@ The deploy role can be assumed only by GitHub OIDC from this repository's `main`
 - Resource-provider reads: CloudFront `ListDistributions` / `ListFunctions` and Logs `DescribeIndexPolicies` / `DescribeResourcePolicies` require `Resource: '*'` and are limited to calls through CloudFormation. Distribution-handler `GetConnectionGroup` / `GetVpcOrigin` reads are limited to those resource types in this account and calls through CloudFormation. These permissions add no mutation rights for those optional distribution features. The existing function/log-group scopes cover the Lambda URL, Lambda permission and remaining Logs handler reads.
 - Route 53: record changes in the `rungie.com` hosted zone limited to A and AAAA records for the public domain name, read access to that zone and change status, and `ListHostedZones` on `*` as required by the RecordSet handler.
 
-An explicit Deny also blocks `CreateStack`, `UpdateStack` and `DeleteStack`, the Cloud Control create/update/delete resource APIs, stack-refactor creation/execution and `ImportStacksToStackSet`, even if another policy grants them. Another one blocks a change set that names resources to import (`cloudformation:ImportResourceTypes`). That condition key does not cover the change set option `ImportExistingResources`, for which IAM has no condition key; the deployment script never uses that option. The declared resource types limit what the role could import with it to the types of the application. Of those it could not adopt another project's distribution, because it has no permission on a distribution that does not already carry this service's tag.
+An explicit Deny also blocks `CreateStack`, `UpdateStack` and `DeleteStack`, the Cloud Control create/update/delete resource APIs, stack-refactor creation/execution and `ImportStacksToStackSet`, even if another policy grants them. Another one blocks a change set that names resources to import (`cloudformation:ImportResourceTypes`). That condition key does not cover the change set option `ImportExistingResources`, for which IAM has no condition key; the deployment script never uses that option. The declared resource types limit what the role could import with it to the types in that list. Of those it could not adopt another project's distribution, because it has no permission on a distribution that does not already carry this service's tag.
 
 Treat the deploy role as sensitive: it can change the edge configuration and read the origin secret. Anyone who can write to `main` controls the deployed edge function code, including its allowlist enforcement. A principal with `ssm:PutParameter` on the allowlist parameter can change the list used by the next deploy; this ability is not exclusive to administrators updating bootstrap. The deploy role itself can only read that parameter.
 
@@ -545,7 +428,7 @@ The function auto-publishes to the live stage. Add a new address before WildDuck
 
 ## Rollback
 
-The artifact bucket keeps the zip of every deployed release under its sha256. A rollback deploys one of them through the same change set and the same checks as any deployment.
+The artifact bucket keeps the zip of every release that `scripts/cfn-deploy.ts` deployed, under its sha256. A rollback deploys one of them through the same change set and the same checks as any deployment.
 
 - **Emergency.** Stop training immediately by deleting the WildDuck webhook, or set the function's reserved concurrency to 0 (`aws lambda put-function-concurrency --region us-west-2 --function-name wildduck-spam-trainer-prod-webhook --reserved-concurrent-executions 0`). A later deployment does not necessarily undo that setting: set it back to 5 yourself.
 - **Return to an earlier zip.** In a shell prepared as in [Deploying by hand](#deploying-by-hand), list the stored zips, oldest first, and read the release version and commit of a candidate:

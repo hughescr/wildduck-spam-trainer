@@ -25,10 +25,11 @@ export const REGION = 'us-west-2';
 /** The stack's own tags. CloudFormation copies them to every taggable resource, so a change touches all of them. */
 export const STACK_TAGS: Readonly<Record<string, string>> = { Project: 'Email', Service: 'wildduck-spam-trainer', STAGE: 'prod' };
 /**
- * The resource types that a change set may work with: those of infra/app.yml, and the published
- * version that leaves the stack with the first deployment after the takeover. Every change set
- * declares them, and the deploy role may create one only if it declares no other type
- * (ServiceStackChangeSet in infra/bootstrap.yml).
+ * The resource types that every change set declares. The deploy role may create a change set only
+ * if it declares no type outside the same list in ServiceStackChangeSet (infra/bootstrap.yml),
+ * which takes effect only when an administrator updates the bootstrap stack. The list has the
+ * types of infra/app.yml and AWS::Lambda::Version, of which the stack has no resource:
+ * scripts/cfn-gate.ts refuses every change to one.
  */
 export const RESOURCE_TYPES: readonly string[] = [
     'AWS::CloudFront::Distribution', 'AWS::CloudFront::Function', 'AWS::Lambda::Function', 'AWS::Lambda::Permission', 'AWS::Lambda::Url', 'AWS::Lambda::Version', 'AWS::Logs::LogGroup', 'AWS::Route53::RecordSet',
