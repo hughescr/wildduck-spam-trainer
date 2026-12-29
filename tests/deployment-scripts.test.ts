@@ -2,60 +2,12 @@ import { describe, expect, test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { BlockList, isIP } from 'node:net';
 
-const deploySource = await Bun.file('scripts/deploy.sh').text();
 const verifySource = await Bun.file('scripts/verify-deployment.mjs').text();
-const bootstrap = Bun.YAML.parse(await Bun.file('infra/bootstrap.yml').text()) as { Parameters: Record<string, { AllowedPattern: string }> };
-const template = Bun.YAML.parse(await Bun.file('serverless.yml').text()) as { resources: { Resources: { ViewerRequestFunction: { Properties: { FunctionCode: string } } } } };
+const template = Bun.YAML.parse(await Bun.file('infra/app.yml').text()) as { Resources: { ViewerRequestFunction: { Properties: { FunctionCode: string } } } };
 const environment = {
-    AWS_DEPLOYMENT_BUCKET_NAME: 'test-bucket', AWS_EXECUTION_ROLE_ARN: 'test-role', SERVERLESS_ACCESS_KEY: 'test-key',
     TRAINING_PROXY_KEY_PARAMETER: '/wildduck-spam-trainer/prod/training-proxy-key',
     ORIGIN_VERIFY_SECRET_ID: 'wildduck-spam-trainer/prod/origin-verify-key',
 };
-
-async function runDeploy(allowlist: unknown, serial: unknown = '1', awsStatus = 0) {
-    const source = deploySource.replace('[[ -f dist/function.zip ]]', 'true').replace('node_modules/.bin/serverless deploy --stage prod', 'printf \'DEPLOYED:%s:%s\\n\' "$ALLOWED_SOURCE_IPS" "$ORIGIN_SECRET_ROTATION_SERIAL"');
-    const mockAws = `aws() {
-        case "$*" in
-            *allowed-source-ips*) printf '%s' "$MOCK_ALLOWED" ;;
-            *origin-secret-rotation-serial*) printf '%s' "$MOCK_SERIAL" ;;
-            *) return 99 ;;
-        esac
-        printf '%s' 'PRIVATE_AWS_ERROR' >&2
-        return "$MOCK_AWS_STATUS"
-    }`;
-    const process = Bun.spawn(['bash', '-c', `${mockAws}\n${source}`], {
-        env: { ...environment, PATH: Bun.env['PATH'] ?? '', MOCK_ALLOWED: JSON.stringify(allowlist), MOCK_SERIAL: JSON.stringify(serial), MOCK_AWS_STATUS: String(awsStatus), ALLOWED_SOURCE_IPS: "unvalidated';code", ORIGIN_SECRET_ROTATION_SERIAL: 'unvalidated' },
-        stdout: 'pipe', stderr: 'pipe',
-    });
-    const [status, stdout, stderr] = await Promise.all([process.exited, new Response(process.stdout).text(), new Response(process.stderr).text()]);
-    return { status, stdout, stderr };
-}
-
-describe('deploy-time SSM validation with a mocked AWS CLI', () => {
-    test('uses exactly the bootstrap patterns and deploys the validated snapshot', async () => {
-        for (const name of ['AllowedSourceIps', 'OriginSecretRotationSerial']) {
-            expect(deploySource).toContain(`'${bootstrap.Parameters[name]?.AllowedPattern}'`);
-        }
-        expect(deploySource.indexOf('aws ssm get-parameter')).toBeLessThan(deploySource.indexOf('node_modules/.bin/serverless deploy'));
-        expect(deploySource).toContain('export ALLOWED_SOURCE_IPS ORIGIN_SECRET_ROTATION_SERIAL');
-        expect(await runDeploy('192.0.2.1,2001:db8::1', '123456789')).toEqual({ status: 0, stdout: 'DEPLOYED:192.0.2.1,2001:db8::1:123456789\n', stderr: '' });
-        expect((await runDeploy(Array.from({ length: 50 }, () => '::1').join(','))).status).toBe(0);
-    });
-
-    test('rejects injection, malformed values, trailing newlines, excess entries and non-strings without disclosure', async () => {
-        for (const value of ["1.2.3.4';throw 1;//", '1.2.3.4\n', '1.2.3.4\r', '1.2.3.4, 5.6.7.8', '1.2.3.4/32', '', 'a'.repeat(46), Array.from({ length: 51 }, () => '::1').join(','), null, 123]) {
-            const result = await runDeploy(value);
-            expect(result).toEqual({ status: 1, stdout: '', stderr: 'Invalid or unreadable source-IP allowlist\n' });
-        }
-    });
-
-    test('rejects invalid rotation serials and AWS failures without disclosure', async () => {
-        for (const serial of ['', '1234567890', '1\n', '-1', '1;code', null, 1]) {
-            expect(await runDeploy('192.0.2.1', serial)).toEqual({ status: 1, stdout: '', stderr: 'Invalid or unreadable origin rotation serial\n' });
-        }
-        expect(await runDeploy('192.0.2.1', '1', 1)).toEqual({ status: 1, stdout: '', stderr: 'Invalid or unreadable source-IP allowlist\n' });
-    });
-});
 
 type ViewerEvent = { viewer: { ip: string }; request: { method: string; uri: string } };
 type ViewerResult = { statusCode?: number; method?: string; uri?: string };
@@ -68,12 +20,14 @@ interface VerifyOptions {
     malformedOutput?: boolean;
     rejectAllowed?: boolean;
     acceptDenied?: boolean;
+    /** A stack output that is absent. */
+    withoutOutput?: string;
 }
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor as new (...args: string[]) => (...args: unknown[]) => Promise<void>;
 
 async function runVerify(options: VerifyOptions = {}) {
     const allowlist = options.allowlist ?? '192.0.2.1,2001:db8::1,::ffff:192.0.2.2,010.000.000.001';
-    const functionCode = template.resources.Resources.ViewerRequestFunction.Properties.FunctionCode.replace(/\$\{[^}]+\}/g, () => allowlist);
+    const functionCode = template.Resources.ViewerRequestFunction.Properties.FunctionCode.replaceAll('<<AllowedSourceIps>>', () => allowlist);
     const handler = new Function(`${functionCode}\nreturn handler;`)() as (event: ViewerEvent) => ViewerResult;
     const tested: string[] = [];
     const calls: string[][] = [];
@@ -94,7 +48,7 @@ async function runVerify(options: VerifyOptions = {}) {
             case 'get-function-concurrency': result = { ReservedConcurrentExecutions: 5 }; break;
             case 'get-function-url-config': result = { AuthType: 'NONE', FunctionUrl: 'https://direct.example/' }; break;
             case 'describe-stacks':
-                result = { Stacks: [{ Outputs: Object.entries({ PublicWebhookUrl: 'https://public.example/hooks/wildduck', DistributionId: 'distribution-id', DistributionDomainName: 'distribution.example', WebhookLambdaFunctionUrl: 'https://direct.example/' }).map(([OutputKey, OutputValue]) => ({ OutputKey, OutputValue })) }] };
+                result = { Stacks: [{ Outputs: Object.entries({ PublicWebhookUrl: 'https://public.example/hooks/wildduck', DistributionId: 'distribution-id', DistributionDomainName: 'distribution.example', WebhookLambdaFunctionUrl: 'https://direct.example/' }).filter(([name]) => name !== options.withoutOutput).map(([OutputKey, OutputValue]) => ({ OutputKey, OutputValue })) }] };
                 break;
             case 'get-parameter':
                 expect(args).toContain('/wildduck-spam-trainer/prod/allowed-source-ips');
@@ -162,13 +116,25 @@ describe('post-deploy verification with mocked AWS and HTTP', () => {
         expect(result.tested.at(-1)).toBe('192.0.2.51');
     });
 
-    test('fails on rejected allowlisted requests, accepted outsiders, function errors and malformed output without leaking it', async () => {
-        for (const options of [{ rejectAllowed: true }, { acceptDenied: true }, { testError: true }, { malformedOutput: true }, { awsError: true }, { allowlist: 'not-an-ip' }]) {
-            const result = await runVerify(options);
-            expect(result.error).toBeDefined();
-            expect(`${result.error}${result.logs}`).not.toContain('PRIVATE_');
-            expect(result.fetchCount).toBe(0);
-        }
+    test.each<[string, VerifyOptions, string]>([
+        ['a rejected allowlisted request', { rejectAllowed: true }, 'LIVE viewer function rejected an allowlisted webhook POST'],
+        ['an accepted outsider', { acceptDenied: true }, 'LIVE viewer function must reject a non-allowlisted webhook POST'],
+        ['a function error', { testError: true }, 'LIVE viewer function test failed'],
+        ['malformed output', { malformedOutput: true }, 'Invalid LIVE viewer function test output'],
+        ['a failure of AWS', { awsError: true }, 'AWS verification request failed'],
+        ['a malformed allowlist', { allowlist: 'not-an-ip' }, 'Invalid source-IP allowlist'],
+        ['an allowlist entry that is no address', { allowlist: '192.0.2.1,deadbeef' }, 'Invalid source-IP allowlist address'],
+    ])('fails on %s with a fixed message, without leaking anything', async (_label, options, message) => {
+        const result = await runVerify(options);
+        expect(result.error).toBe(message);
+        expect(result.logs).toBe('');
+        expect(result.fetchCount).toBe(0);
+    });
+
+    test.each(['WebhookLambdaFunctionUrl', 'PublicWebhookUrl', 'DistributionId', 'DistributionDomainName'])('fails without the stack output %s', async (withoutOutput) => {
+        const result = await runVerify({ withoutOutput });
+        expect(result.error).toBe(`Stack output ${withoutOutput} is missing`);
+        expect(result.fetchCount).toBe(0);
     });
 
     test('JSON null, arrays, primitives and invalid JSON are failed health checks, not network errors', async () => {

@@ -1,14 +1,10 @@
 import { describe, expect, test } from 'bun:test';
+import { LOG_GROUP_EDITS } from '../scripts/cfn-gate';
+import { artifactKey, EDGE_SETTINGS, REGION, RESOURCE_TYPES, STACK_NAME, STACK_TAGS } from '../scripts/cfn-template';
 
 type Resource = { Type: string; Condition?: string; DeletionPolicy?: string; UpdateReplacePolicy?: string; Properties: Record<string, unknown> };
 interface PolicyStatement { Sid?: string; Effect?: string; Action: string | string[]; Resource: unknown; Condition?: unknown }
-interface Serverless {
-    service: string; frameworkVersion: string; configValidationMode: string;
-    provider: { runtime: string; architecture: string; region: string; stage: string; deploymentMethod: string; memorySize: number; timeout: number; logRetentionInDays: number; versionFunctions: boolean; iam: { role: string }; environment: Record<string, unknown>; stackTags: Record<string, string>; tags: Record<string, string> };
-    build: { esbuild: boolean }; package: { artifact: string };
-    functions: Record<string, { handler: string; url: unknown; reservedConcurrency: number; description: string }>;
-    resources: { extensions: Record<string, { Properties: Record<string, unknown> }>; Resources: Record<string, Resource>; Outputs: Record<string, { Value: unknown }> };
-}
+interface App { Resources: Record<string, Resource>; Outputs: Record<string, { Description?: string; Value: unknown }> }
 interface Bootstrap {
     Parameters: Record<string, { Type: string; Default?: string; AllowedPattern?: string; AllowedValues?: string[] }>;
     Conditions: Record<string, unknown>;
@@ -23,13 +19,12 @@ interface DistributionConfig {
     WebACLId?: unknown;
 }
 
-const serverlessText = await Bun.file('serverless.yml').text();
+const appText = await Bun.file('infra/app.yml').text();
 const bootstrapText = await Bun.file('infra/bootstrap.yml').text();
 const workflowText = await Bun.file('.github/workflows/ci.yml').text();
-const deployScript = await Bun.file('scripts/deploy.sh').text();
-const serverless = Bun.YAML.parse(serverlessText) as Serverless;
+const app = Bun.YAML.parse(appText) as App;
 const bootstrap = Bun.YAML.parse(bootstrapText) as Bootstrap;
-const resources = { ...bootstrap.Resources, ...serverless.resources.Resources };
+const resources = { ...bootstrap.Resources, ...app.Resources };
 const distribution = resources['PublicDistribution']?.Properties['DistributionConfig'] as DistributionConfig;
 function resource(name: string): Resource {
     const found = resources[name];
@@ -41,55 +36,52 @@ function resource(name: string): Resource {
 const statements = (role: string) => (resource(role).Properties['Policies'] as { PolicyDocument: { Statement: PolicyStatement[] } }[]).flatMap(policy => policy.PolicyDocument.Statement);
 const actions = (statement: PolicyStatement) => (typeof statement.Action === 'string' ? [statement.Action] : statement.Action);
 
-describe('application stack (serverless.yml)', () => {
-    const fn = serverless.functions['webhook'];
+describe('application stack (infra/app.yml)', () => {
+    const fn = resource('WebhookLambdaFunction').Properties;
 
     test('runtime footprint: Node 26 arm64 in us-west-2, 1024 MB floor, 25 s timeout, reserved concurrency 5', () => {
-        expect(serverless.frameworkVersion).toBe('4');
-        expect(serverless.configValidationMode).toBe('error');
-        expect(serverless.provider.runtime).toBe('nodejs26.x');
-        expect(serverless.provider.architecture).toBe('arm64');
-        expect(serverless.provider.region).toBe('us-west-2');
-        expect(serverless.provider.memorySize).toBeGreaterThanOrEqual(1024);
-        expect(serverless.provider.timeout).toBe(25);
-        expect(serverless.provider.logRetentionInDays).toBe(14);
-        expect(serverless.provider.versionFunctions).toBe(true);
-        expect(fn?.reservedConcurrency).toBe(5);
-        expect(fn?.url).toBe(true);
-        expect(fn?.handler).toBe('handler.handler');
-        expect(fn?.description).toBe('wildduck-spam-trainer ${file(./package.json):version}');
-    });
-
-    test('deploys the prebuilt artifact and edge resources together using direct deployment', () => {
-        expect(serverless.build.esbuild).toBe(false);
-        expect(serverless.package.artifact).toBe('dist/function.zip');
-        expect(serverless.provider.deploymentMethod).toBe('direct');
-        expect(serverless.provider.stage).toBe('prod');
-        expect(serverless.service).toBe('wildduck-spam-trainer');
-        expect(Object.keys(serverless.resources.Resources).sort()).toEqual(['PublicDistribution', 'PublicDnsA', 'PublicDnsAAAA', 'ViewerRequestFunction']);
-        const env = [...new Set([...serverlessText.matchAll(/\$\{env:([A-Z_]+)/g)].map(match => match[1]))].sort();
-        expect(env).toEqual(['ALLOWED_SOURCE_IPS', 'AWS_DEPLOYMENT_BUCKET_NAME', 'AWS_EXECUTION_ROLE_ARN', 'ORIGIN_SECRET_ROTATION_SERIAL', 'ORIGIN_VERIFY_SECRET_ID', 'TRAINING_PROXY_KEY_PARAMETER']);
-        expect(serverlessText).not.toContain('cfnRole');
-        expect(serverlessText).not.toContain('deploymentRole');
-    });
-
-    test('only resource names reach the Lambda environment, via exact-name-guarded variables', () => {
-        expect(serverless.provider.environment).toEqual({
-            TRAINING_PROXY_KEY_PARAMETER: "${env:TRAINING_PROXY_KEY_PARAMETER, ''}",
-            ORIGIN_VERIFY_SECRET_ID: "${env:ORIGIN_VERIFY_SECRET_ID, ''}",
+        expect(REGION).toBe('us-west-2');
+        expect(fn).toMatchObject({
+            FunctionName: 'wildduck-spam-trainer-prod-webhook', Runtime: 'nodejs26.x', Architectures: ['arm64'], Timeout: 25, ReservedConcurrentExecutions: 5,
+            Handler: 'handler.handler', Description: 'wildduck-spam-trainer <<ReleaseVersion>>',
         });
-        expect(deployScript).toContain("[[ \"$TRAINING_PROXY_KEY_PARAMETER\" == '/wildduck-spam-trainer/prod/training-proxy-key' ]]");
-        expect(deployScript).toContain("[[ \"$ORIGIN_VERIFY_SECRET_ID\" == 'wildduck-spam-trainer/prod/origin-verify-key' ]]");
+        expect(fn['MemorySize']).toBeGreaterThanOrEqual(1024);
+        expect(resource('WebhookLogGroup').Properties).toMatchObject({ LogGroupName: '/aws/lambda/wildduck-spam-trainer-prod-webhook', RetentionInDays: 14 });
+    });
+
+    test('the public Function URL has exactly the two permissions that it needs, for its own function only', () => {
+        const arn = { 'Fn::GetAtt': ['WebhookLambdaFunction', 'Arn'] };
+        expect(resource('WebhookLambdaFunctionUrl')).toEqual({ Type: 'AWS::Lambda::Url', Properties: { AuthType: 'NONE', TargetFunctionArn: arn } });
+        expect(resource('WebhookLambdaPermissionFnUrl')).toEqual({ Type: 'AWS::Lambda::Permission', Properties: { FunctionName: arn, Action: 'lambda:InvokeFunctionUrl', Principal: '*', FunctionUrlAuthType: 'NONE' } });
+        // The second one admits only calls through the Function URL.
+        expect(resource('WebhookLambdaPermissionFnUrlInvokeFunction')).toEqual({ Type: 'AWS::Lambda::Permission', Properties: { FunctionName: arn, Action: 'lambda:InvokeFunction', Principal: '*', InvokedViaFunctionUrl: true } });
+    });
+
+    test('defines exactly the live resources, and takes only settings, the release and its zip as placeholders', () => {
+        expect(STACK_NAME).toBe('wildduck-spam-trainer-prod');
+        expect(Object.keys(app.Resources).sort()).toEqual([
+            'PublicDistribution', 'PublicDnsA', 'PublicDnsAAAA', 'ViewerRequestFunction', 'WebhookLambdaFunction', 'WebhookLambdaFunctionUrl', 'WebhookLambdaPermissionFnUrl', 'WebhookLambdaPermissionFnUrlInvokeFunction', 'WebhookLogGroup',
+        ]);
+        expect(fn['Code']).toEqual({ S3Bucket: '<<ArtifactBucket>>', S3Key: '<<ArtifactKey>>' });
+        const placeholders = [...new Set([...appText.replaceAll(/^\s*#.*$/gmu, '').matchAll(/<<([^>]*)>>/g)].map(match => match[1]))].sort();
+        expect(placeholders).toEqual(['AllowedSourceIps', 'ArtifactBucket', 'ArtifactKey', 'ExecutionRoleArn', 'OriginSecretRotationSerial', 'OriginVerifySecretId', 'ReleaseVersion', 'TrainingProxyKeyParameter']);
+        // Neither a role nor a parameter of its own: both would be another way to change what is deployed.
+        expect(Object.keys(app).sort()).toEqual(['AWSTemplateFormatVersion', 'Description', 'Outputs', 'Resources']);
+    });
+
+    // tests/cfn-template.test.ts and tests/cfn-deploy.test.ts prove that other names are refused.
+    test('only resource names reach the Lambda environment, via exact-name-guarded variables', () => {
+        expect(fn['Environment']).toEqual({ Variables: { TRAINING_PROXY_KEY_PARAMETER: '<<TrainingProxyKeyParameter>>', ORIGIN_VERIFY_SECRET_ID: '<<OriginVerifySecretId>>' } });
         expect(workflowText).toContain('test "$TRAINING_PROXY_KEY_PARAMETER" = /wildduck-spam-trainer/prod/training-proxy-key');
         expect(workflowText).toContain('test "$ORIGIN_VERIFY_SECRET_ID" = wildduck-spam-trainer/prod/origin-verify-key');
-        expect(serverless.provider.iam.role).toContain('${env:AWS_EXECUTION_ROLE_ARN');
+        expect(fn['Role']).toBe('<<ExecutionRoleArn>>');
     });
 });
 
 describe('one-time bootstrap structure', () => {
     test('owns only the stable foundation and admin edge settings, without a Function URL input', () => {
         expect(bootstrapText).not.toContain('FunctionUrlOrigin');
-        expect(serverlessText).not.toContain('FunctionUrlOrigin');
+        expect(appText).not.toContain('FunctionUrlOrigin');
         expect(bootstrap.Conditions).toBeUndefined();
         expect(Object.keys(bootstrap.Parameters).sort()).toEqual(['AllowedSourceIps', 'GitHubRepositoryId', 'HostedZoneId', 'OriginSecretRotationSerial', 'PublicDomainName']);
         expect(Object.keys(bootstrap.Resources).sort()).toEqual(['AllowedSourceIpsParameter', 'ArtifactBucket', 'ExecutionRole', 'GitHubDeployRole', 'OriginSecretRotationSerialParameter', 'OriginVerifySecret', 'SSLCertificate']);
@@ -109,12 +101,15 @@ describe('one-time bootstrap structure', () => {
     test('exports stable inputs only; mutable settings are read from SSM on every service deploy', () => {
         for (const [name, ref] of [['CertificateArn', 'SSLCertificate'], ['HostedZoneId', 'HostedZoneId'], ['PublicDomainName', 'PublicDomainName']] as const) {
             expect(bootstrap.Outputs[name]).toEqual({ Value: { Ref: ref }, Export: { Name: `wildduck-spam-trainer-prod-${name}` } });
-            expect(serverlessText).toContain(`Fn::ImportValue: wildduck-spam-trainer-prod-${name}`);
+            expect(appText).toContain(`Fn::ImportValue: wildduck-spam-trainer-prod-${name}`);
         }
         expect(Object.keys(bootstrap.Outputs).sort()).toEqual(['ArtifactBucketName', 'CertificateArn', 'ExecutionRoleArn', 'GitHubDeployRoleArn', 'HostedZoneId', 'OriginVerifySecretArn', 'PublicDomainName']);
-        expect(serverlessText).toContain('${env:ALLOWED_SOURCE_IPS, ssm(raw):/wildduck-spam-trainer/prod/allowed-source-ips}');
-        expect(serverlessText).toContain('${env:ORIGIN_SECRET_ROTATION_SERIAL, ssm(raw):/wildduck-spam-trainer/prod/origin-secret-rotation-serial}');
-        expect(serverless.resources.Outputs).toEqual({
+        // tests/cfn-deploy.test.ts proves that each deployment reads both parameters, once.
+        for (const [setting, name] of [['allowedSourceIps', 'AllowedSourceIpsParameter'], ['rotationSerial', 'OriginSecretRotationSerialParameter']] as const) {
+            expect(resource(name).Properties['Name']).toBe(EDGE_SETTINGS[setting].parameter);
+        }
+        expect(app.Outputs).toEqual({
+            WebhookLambdaFunctionUrl: { Description: 'Lambda Function URL', Value: { 'Fn::GetAtt': ['WebhookLambdaFunctionUrl', 'FunctionUrl'] } },
             PublicWebhookUrl: { Value: { 'Fn::Join': ['', ['https://', { 'Fn::ImportValue': 'wildduck-spam-trainer-prod-PublicDomainName' }, '/hooks/wildduck']] } },
             DistributionId: { Value: { Ref: 'PublicDistribution' } },
             DistributionDomainName: { Value: { 'Fn::GetAtt': ['PublicDistribution', 'DomainName'] } },
@@ -123,14 +118,11 @@ describe('one-time bootstrap structure', () => {
 
     test('every supported resource has the Email billing tag and service ownership tag', () => {
         const tags = { Project: 'Email', Service: 'wildduck-spam-trainer' };
-        expect(serverless.provider.tags).toEqual(tags);
-        expect(serverless.provider.stackTags).toEqual(tags);
-        expect(serverless.resources.extensions).toEqual({
-            WebhookLogGroup: { Properties: { Tags: [{ Key: 'Project', Value: 'Email' }, { Key: 'Service', Value: 'wildduck-spam-trainer' }] } },
-        });
+        // STAGE is on the live stack already; CloudFormation would copy a change of it to every resource.
+        expect(STACK_TAGS).toEqual({ ...tags, STAGE: 'prod' });
         for (const [name, entry] of Object.entries(resources)) {
-            // Custom certificate contract has no verified Tags support; policies/records are untaggable.
-            if (['SSLCertificate', 'PublicDnsA', 'PublicDnsAAAA'].includes(name)) {
+            // Custom certificate contract has no verified Tags support; policies, records, permissions and Function URLs are untaggable.
+            if (['SSLCertificate', 'PublicDnsA', 'PublicDnsAAAA', 'WebhookLambdaFunctionUrl', 'WebhookLambdaPermissionFnUrl', 'WebhookLambdaPermissionFnUrlInvokeFunction'].includes(name)) {
                 expect(entry.Properties['Tags']).toBeUndefined();
             } else if (entry.Type === 'AWS::SSM::Parameter') {
                 expect(entry.Properties['Tags']).toEqual(tags);
@@ -173,7 +165,9 @@ describe('CloudFront distribution', () => {
         expect(origin?.CustomOriginConfig).toEqual({ OriginProtocolPolicy: 'https-only', OriginReadTimeout: 30, OriginSSLProtocols: ['TLSv1.2'] });
         expect(origin?.OriginAccessControlId).toBeUndefined();
         expect(distribution.WebACLId).toBeUndefined();
-        expect(Object.values(resources).some(resource => /OriginAccessControl|WAF|ApiGateway|Lambda::Function$/.test(resource.Type))).toBe(false);
+        expect(Object.values(resources).some(resource => /OriginAccessControl|WAF|ApiGateway/.test(resource.Type))).toBe(false);
+        // The webhook is the only Lambda function: there is none at the edge.
+        expect(Object.entries(resources).filter(([, entry]) => entry.Type === 'AWS::Lambda::Function').map(([name]) => name)).toEqual(['WebhookLambdaFunction']);
         expect(distribution.Enabled).toBe(true);
         expect(distribution.IPV6Enabled).toBe(true);
         expect(distribution.HttpVersion).toBe('http2and3');
@@ -182,7 +176,7 @@ describe('CloudFront distribution', () => {
 
     test('the origin secret header is a Secrets Manager dynamic reference; the value never appears in the template', () => {
         expect(distribution.Origins[0]?.OriginCustomHeaders).toEqual([
-            { HeaderName: 'X-Origin-Verify', HeaderValue: '{{resolve:secretsmanager:${env:ORIGIN_VERIFY_SECRET_ID}:SecretString}}' },
+            { HeaderName: 'X-Origin-Verify', HeaderValue: '{{resolve:secretsmanager:<<OriginVerifySecretId>>:SecretString}}' },
         ]);
         const secret = resources['OriginVerifySecret'];
         expect(secret?.Type).toBe('AWS::SecretsManager::Secret');
@@ -195,7 +189,7 @@ describe('CloudFront distribution', () => {
 
     test('a rotation serial is wired into the distribution so updates re-resolve the dynamic reference', () => {
         expect(bootstrap.Parameters['OriginSecretRotationSerial']?.Default).toBe('1');
-        expect(distribution.Comment).toBe('wildduck-spam-trainer webhook edge (origin secret serial ${env:ORIGIN_SECRET_ROTATION_SERIAL, ssm(raw):/wildduck-spam-trainer/prod/origin-secret-rotation-serial})');
+        expect(distribution.Comment).toBe('wildduck-spam-trainer webhook edge (origin secret serial <<OriginSecretRotationSerial>>)');
     });
 
     test('single default behavior: seven methods, CachingDisabled, managed origin policy, viewer-request function', () => {
@@ -244,11 +238,12 @@ describe('IAM', () => {
             expect(all.some(action => action.startsWith(forbidden))).toBe(false);
         }
         const wildcard = deploy.filter(statement => statement.Effect === 'Allow' && statement.Resource === '*').flatMap(actions).sort();
-        expect(wildcard).toEqual(['cloudformation:ValidateTemplate', 'cloudfront:CreateDistribution', 'cloudfront:CreateFunction', 'cloudfront:ListDistributions', 'cloudfront:ListFunctions', 'logs:DescribeIndexPolicies', 'logs:DescribeLogGroups', 'logs:DescribeResourcePolicies', 'route53:ListHostedZones']);
+        // Lists and descriptions only: every grant that changes something names its resource.
+        expect(wildcard).toEqual(['cloudfront:ListDistributions', 'cloudfront:ListFunctions', 'logs:DescribeIndexPolicies', 'logs:DescribeLogGroups', 'logs:DescribeResourcePolicies', 'route53:ListHostedZones']);
         const allowedActions = deploy.filter(statement => statement.Effect === 'Allow').flatMap(actions);
-        expect(allowedActions).not.toContain('cloudformation:CreateChangeSet');
-        expect(allowedActions).not.toContain('cloudformation:ExecuteChangeSet');
-        expect(allowedActions).not.toContain('cloudformation:DeleteStack');
+        for (const creationOrRemoval of [
+            'cloudformation:CreateStack', 'cloudformation:UpdateStack', 'cloudformation:DeleteStack', 'cloudfront:CreateDistribution', 'cloudfront:CreateFunction', 'cloudfront:DeleteDistribution', 'cloudfront:DeleteFunction', 's3:DeleteObject',
+        ]) { expect(allowedActions).not.toContain(creationOrRemoval); }
         const lambda = deploy.find(statement => actions(statement).includes('lambda:*'));
         expect(lambda?.Resource).toEqual([
             { 'Fn::Sub': 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:wildduck-spam-trainer-prod-webhook' },
@@ -259,12 +254,61 @@ describe('IAM', () => {
             { 'Fn::Sub': 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/wildduck-spam-trainer-prod-webhook' },
             { 'Fn::Sub': 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/wildduck-spam-trainer-prod-webhook:*' },
         ]);
-        const stack = deploy.find(statement => actions(statement).includes('cloudformation:UpdateStack'));
-        expect(stack?.Resource).toEqual({ 'Fn::Sub': 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/wildduck-spam-trainer-prod/*' });
-        const objects = deploy.find(statement => actions(statement).includes('s3:PutObject'));
-        expect(objects?.Resource).toEqual({ 'Fn::Sub': '${ArtifactBucket.Arn}/serverless/wildduck-spam-trainer/prod/*' });
+        const serviceStack = { 'Fn::Sub': 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/wildduck-spam-trainer-prod/*' };
+        expect(deploy.filter(statement => statement.Effect === 'Allow' && actions(statement).some(action => action.startsWith('cloudformation:') && !action.endsWith('tagResource') && !action.endsWith('TagResource')))).toEqual([
+            {
+                Sid: 'ServiceStackChangeSet', Effect: 'Allow', Action: 'cloudformation:CreateChangeSet', Resource: serviceStack,
+                Condition: { 'ForAllValues:StringEquals': { 'cloudformation:ResourceTypes': RESOURCE_TYPES }, Null: { 'cloudformation:ResourceTypes': 'false' } },
+            },
+            {
+                Sid: 'ServiceStack', Effect: 'Allow',
+                Action: [
+                    'cloudformation:DeleteChangeSet', 'cloudformation:DescribeChangeSet', 'cloudformation:ExecuteChangeSet', 'cloudformation:DescribeStacks', 'cloudformation:DescribeStackEvents', 'cloudformation:DescribeStackResource',
+                    'cloudformation:DescribeStackResources', 'cloudformation:GetTemplate', 'cloudformation:GetTemplateSummary', 'cloudformation:ListStackResources', 'cloudformation:CancelUpdateStack', 'cloudformation:ContinueUpdateRollback',
+                ],
+                Resource: serviceStack,
+            },
+        ]);
+        expect(deploy.filter(statement => actions(statement).some(action => action.startsWith('s3:')))).toEqual([
+            { Sid: 'ArtifactBucketRead', Effect: 'Allow', Action: 's3:ListBucket', Resource: { 'Fn::GetAtt': ['ArtifactBucket', 'Arn'] } },
+            { Sid: 'ServiceArtifacts', Effect: 'Allow', Action: ['s3:GetObject', 's3:PutObject'], Resource: { 'Fn::Sub': '${ArtifactBucket.Arn}/serverless/wildduck-spam-trainer/prod/*' } },
+        ]);
+        // What scripts/cfn-deploy.ts stores is inside that prefix.
+        expect(artifactKey('x')).toStartWith('serverless/wildduck-spam-trainer/prod/');
         const iam = deploy.find(statement => actions(statement).some(action => action.startsWith('iam:')));
         expect(iam).toEqual({ Sid: 'ExecutionRoleOnly', Effect: 'Allow', Action: ['iam:GetRole', 'iam:PassRole'], Resource: { 'Fn::GetAtt': ['ExecutionRole', 'Arn'] }, Condition: { StringEqualsIfExists: { 'iam:PassedToService': 'lambda.amazonaws.com' } } });
+    });
+
+    test('a change set may work with exactly the resource types of the application and the published version', () => {
+        // The published version is only in the stack that the Serverless Framework deployed.
+        expect(RESOURCE_TYPES).toEqual([...new Set([...Object.values(app.Resources).map(entry => entry.Type), 'AWS::Lambda::Version'])].sort());
+    });
+
+    /** Whether IAM lets the deploy role create a change set whose request has these condition keys. */
+    const mayCreateChangeSet = (context: Record<string, string[]>): boolean => {
+        // An absent key and an empty list are the same to IAM: Null is true, and ForAllValues holds.
+        const values = (key: string) => context[key] ?? [];
+        const holds = (operator: string, key: string, expected: unknown): boolean => {
+            if (operator === 'Null') { return String(values(key).length === 0) === expected; }
+            if (operator === 'ForAllValues:StringEquals') { return values(key).every(value => (expected as string[]).includes(value)); }
+            throw new Error(`the test does not know the operator ${operator}`);
+        };
+        const matching = statements('GitHubDeployRole').filter(statement => actions(statement).includes('cloudformation:CreateChangeSet')
+            && Object.entries(statement.Condition ?? {}).every(([operator, keys]) => Object.entries(keys as Record<string, unknown>).every(([key, expected]) => holds(operator, key, expected))));
+        return matching.some(statement => statement.Effect === 'Allow') && !matching.some(statement => statement.Effect === 'Deny');
+    };
+
+    test('a change set that declares no resource types, another type, or an import is refused', () => {
+        const ResourceTypes = 'cloudformation:ResourceTypes';
+        for (const types of [[...RESOURCE_TYPES], ['AWS::Lambda::Function']]) { expect(mayCreateChangeSet({ [ResourceTypes]: types })).toBe(true); }
+        expect(mayCreateChangeSet({})).toBe(false);
+        expect(mayCreateChangeSet({ [ResourceTypes]: [] })).toBe(false);
+        // The first three have no tags that could show whose they are.
+        for (const type of ['AWS::Logs::ResourcePolicy', 'AWS::CloudFront::OriginRequestPolicy', 'AWS::Lambda::EventInvokeConfig', 'AWS::IAM::Role', 'AWS::S3::Bucket', 'AWS::*', 'AWS::Lambda::*', '*']) {
+            expect(mayCreateChangeSet({ [ResourceTypes]: [type] })).toBe(false);
+            expect(mayCreateChangeSet({ [ResourceTypes]: [...RESOURCE_TYPES, type] })).toBe(false);
+        }
+        expect(mayCreateChangeSet({ [ResourceTypes]: [...RESOURCE_TYPES], 'cloudformation:ImportResourceTypes': ['AWS::Lambda::Function'] })).toBe(false);
     });
 
     test('CI can only read the two admin edge settings and the exact origin secret', () => {
@@ -280,49 +324,76 @@ describe('IAM', () => {
         }]);
     });
 
-    test('stack tags are restricted to Project/Service with a nonempty-key guard', () => {
+    test('stack and change set tags are restricted to the three stack tags with a nonempty-key guard', () => {
+        expect(Object.keys(STACK_TAGS).sort()).toEqual(['Project', 'STAGE', 'Service']);
         const tags = statements('GitHubDeployRole').filter(statement => actions(statement).some(action => ['cloudformation:TagResource', 'cloudformation:UntagResource'].includes(action)));
         expect(tags).toEqual([{
             Sid: 'ServiceStackTags', Effect: 'Allow', Action: ['cloudformation:TagResource', 'cloudformation:UntagResource'],
-            Resource: { 'Fn::Sub': 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/wildduck-spam-trainer-prod/*' },
-            Condition: { 'ForAllValues:StringEquals': { 'aws:TagKeys': ['Project', 'Service'] }, Null: { 'aws:TagKeys': 'false' } },
+            Resource: [
+                { 'Fn::Sub': 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/wildduck-spam-trainer-prod/*' },
+                { 'Fn::Sub': 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/deploy-*/*' },
+            ],
+            Condition: { 'ForAllValues:StringEquals': { 'aws:TagKeys': ['Project', 'Service', 'STAGE'] }, Null: { 'aws:TagKeys': 'false' } },
         }]);
     });
 
-    test('alternate resource adoption and mutation paths are explicitly denied regardless of future Allows', () => {
-        expect(statements('GitHubDeployRole').filter(statement => statement.Effect === 'Deny')).toEqual([{
-            Sid: 'DenyAlternateResourceManagement', Effect: 'Deny',
-            Action: ['cloudformation:CreateChangeSet', 'cloudformation:ExecuteChangeSet', 'cloudformation:CreateResource', 'cloudformation:UpdateResource', 'cloudformation:DeleteResource', 'cloudformation:CreateStackRefactor', 'cloudformation:ExecuteStackRefactor', 'cloudformation:ImportStacksToStackSet'],
-            Resource: '*',
-        }]);
+    test('alternate resource adoption and mutation paths, imports, creation and removal are explicitly denied regardless of other Allows', () => {
+        expect(statements('GitHubDeployRole').filter(statement => statement.Effect === 'Deny')).toEqual([
+            {
+                Sid: 'DenyAlternateResourceManagement', Effect: 'Deny',
+                Action: [
+                    'cloudformation:CreateStack', 'cloudformation:UpdateStack', 'cloudformation:DeleteStack', 'cloudformation:CreateResource', 'cloudformation:UpdateResource', 'cloudformation:DeleteResource',
+                    'cloudformation:CreateStackRefactor', 'cloudformation:ExecuteStackRefactor', 'cloudformation:ImportStacksToStackSet',
+                ],
+                Resource: '*',
+            },
+            // The key is present ("Null" is false) exactly when the change set names resources to import.
+            { Sid: 'DenyResourceImport', Effect: 'Deny', Action: 'cloudformation:CreateChangeSet', Resource: '*', Condition: { Null: { 'cloudformation:ImportResourceTypes': 'false' } } },
+            {
+                Sid: 'DenyServiceCreationAndRemoval', Effect: 'Deny',
+                Action: ['lambda:CreateFunction', 'lambda:DeleteFunction', 'lambda:CreateFunctionUrlConfig', 'lambda:DeleteFunctionUrlConfig', 'lambda:AddPermission', 'lambda:RemovePermission', 'logs:CreateLogGroup', 'logs:DeleteLogGroup'],
+                Resource: '*',
+            },
+        ]);
+    });
+
+    // By action name only. The gate accepts any edit of the function in place, and some would need
+    // more than this, such as ec2 permissions for VpcConfig: such an update fails and rolls back.
+    test('names the actions that the update handlers of the provider schemas need for the usual edits', () => {
+        // The gate refuses other edits of the log group, which would need other actions.
+        expect(LOG_GROUP_EDITS).toEqual(['RetentionInDays', 'Tags']);
+        const required = {
+            'AWS::Lambda::Function': ['lambda:UpdateFunctionConfiguration', 'lambda:UpdateFunctionCode', 'lambda:PutFunctionConcurrency', 'lambda:GetFunction', 'lambda:GetFunctionConfiguration', 'lambda:TagResource', 'lambda:UntagResource', 's3:GetObject', 'iam:PassRole'],
+            'AWS::Logs::LogGroup': ['logs:PutRetentionPolicy', 'logs:DeleteRetentionPolicy', 'logs:TagResource', 'logs:UntagResource'],
+            'AWS::CloudFront::Function': ['cloudfront:UpdateFunction', 'cloudfront:PublishFunction', 'cloudfront:DescribeFunction', 'cloudfront:TagResource', 'cloudfront:UntagResource'],
+            // Its header value is a dynamic reference to the origin secret.
+            'AWS::CloudFront::Distribution': ['cloudfront:UpdateDistribution', 'cloudfront:GetDistribution', 'cloudfront:GetDistributionConfig', 'cloudfront:ListTagsForResource', 'cloudfront:TagResource', 'cloudfront:UntagResource', 'secretsmanager:GetSecretValue'],
+            'AWS::Lambda::Url': ['lambda:UpdateFunctionUrlConfig'],
+            'AWS::Route53::RecordSet': ['route53:ChangeResourceRecordSets', 'route53:GetChange'],
+        };
+        const grants = (effect: string) => statements('GitHubDeployRole').filter(statement => statement.Effect === effect).flatMap(actions);
+        for (const action of Object.values(required).flat()) {
+            expect(grants('Allow').some(grant => grant === action || grant === `${action.split(':')[0]}:*`)).toBe(true);
+            expect(grants('Deny')).not.toContain(action);
+        }
     });
 
     test('CloudFront IAM uses supported tag conditions and an exact viewer function ARN', () => {
         const deploy = statements('GitHubDeployRole');
         const edge = deploy.filter(statement => actions(statement).some(action => action.startsWith('cloudfront:')));
-        expect(edge.map(statement => statement.Sid)).toEqual(['ReadProviderListsViaCloudFormation', 'ReadDistributionDependenciesViaCloudFormation', 'CreateTaggedEdge', 'TagNewEdgeViaCloudFormation', 'ManageServiceDistribution', 'ManageViewerFunction']);
+        expect(edge.map(statement => statement.Sid)).toEqual(['ReadProviderListsViaCloudFormation', 'ReadDistributionDependenciesViaCloudFormation', 'ManageServiceDistribution', 'ManageViewerFunction']);
         const bySid = (sid: string) => edge.find(statement => statement.Sid === sid);
-        expect(bySid('CreateTaggedEdge')).toEqual({
-            Sid: 'CreateTaggedEdge', Effect: 'Allow', Action: ['cloudfront:CreateDistribution', 'cloudfront:CreateFunction'], Resource: '*',
-            Condition: { StringEquals: { 'aws:RequestTag/Project': 'Email', 'aws:RequestTag/Service': 'wildduck-spam-trainer' } },
-        });
-        expect(bySid('TagNewEdgeViaCloudFormation')).toEqual({
-            Sid: 'TagNewEdgeViaCloudFormation', Effect: 'Allow', Action: 'cloudfront:TagResource',
-            Resource: [
-                { 'Fn::Sub': 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*' },
-                { 'Fn::Sub': 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:function/wildduck-spam-trainer-prod-viewer-request' },
-            ],
-            Condition: { StringEquals: { 'aws:CalledViaLast': 'cloudformation.amazonaws.com', 'aws:RequestTag/Project': 'Email', 'aws:RequestTag/Service': 'wildduck-spam-trainer' } },
-        });
+        // A tag that is only requested never gives access: it would let the role take over another distribution.
+        expect(JSON.stringify(statements('GitHubDeployRole'))).not.toContain('aws:RequestTag');
         expect(bySid('ManageServiceDistribution')).toEqual({
             Sid: 'ManageServiceDistribution', Effect: 'Allow',
-            Action: ['cloudfront:GetDistribution', 'cloudfront:GetDistributionConfig', 'cloudfront:UpdateDistribution', 'cloudfront:DeleteDistribution', 'cloudfront:ListTagsForResource', 'cloudfront:TagResource', 'cloudfront:UntagResource'],
+            Action: ['cloudfront:GetDistribution', 'cloudfront:GetDistributionConfig', 'cloudfront:UpdateDistribution', 'cloudfront:ListTagsForResource', 'cloudfront:TagResource', 'cloudfront:UntagResource'],
             Resource: { 'Fn::Sub': 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*' },
             Condition: { StringEquals: { 'aws:ResourceTag/Service': 'wildduck-spam-trainer' } },
         });
         expect(bySid('ManageViewerFunction')).toEqual({
             Sid: 'ManageViewerFunction', Effect: 'Allow',
-            Action: ['cloudfront:DescribeFunction', 'cloudfront:GetFunction', 'cloudfront:TestFunction', 'cloudfront:UpdateFunction', 'cloudfront:PublishFunction', 'cloudfront:DeleteFunction', 'cloudfront:ListTagsForResource', 'cloudfront:TagResource', 'cloudfront:UntagResource'],
+            Action: ['cloudfront:DescribeFunction', 'cloudfront:GetFunction', 'cloudfront:TestFunction', 'cloudfront:UpdateFunction', 'cloudfront:PublishFunction','cloudfront:ListTagsForResource', 'cloudfront:TagResource', 'cloudfront:UntagResource'],
             Resource: { 'Fn::Sub': 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:function/wildduck-spam-trainer-prod-viewer-request' },
         });
         expect(bySid('ReadProviderListsViaCloudFormation')).toEqual({
@@ -413,17 +484,30 @@ describe('CI workflow', () => {
         expect(workflowText).toContain("if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'");
         expect(workflowText.match(/id-token: write/g)).toHaveLength(1);
         expect(workflowText).not.toMatch(/aws-access-key-id|aws-secret-access-key|AWS_SECRET_ACCESS_KEY/);
-        const secrets = [...new Set([...workflowText.matchAll(/secrets\.([A-Z_]+)/g)].map(match => match[1]))];
-        expect(secrets).toEqual(['SERVERLESS_ACCESS_KEY']);
-        expect(workflowText).toContain('bun-version: 1.4.4');
+        expect(workflowText).not.toMatch(/\bsecrets\b/);
+        expect(workflowText.match(/bun-version: \S+/g)).toEqual(['bun-version: 1.5.0', 'bun-version: 1.5.0']);
         expect(workflowText).toContain("node-version: '26'");
         expect(workflowText).toContain('node scripts/verify-deployment.mjs');
         expect(workflowText).not.toContain('PUBLIC_ENDPOINT_ENABLED');
     });
+
+    test('the job with AWS credentials runs no installed package and deploys only the zip that the verify job tested', () => {
+        const { jobs } = Bun.YAML.parse(workflowText) as { jobs: Record<string, { outputs?: unknown; steps: { id?: string; run?: string; env?: Record<string, string> }[] }> };
+        const deployRuns = (jobs['deploy']?.steps ?? []).flatMap(step => step.run ?? []);
+        expect(deployRuns).toEqual(['bun --no-install scripts/cfn-deploy.ts --zip dist/function.zip --zip-sha256 "$ZIP_SHA256"', 'node scripts/verify-deployment.mjs']);
+        expect(jobs['verify']?.outputs).toEqual({ 'zip-sha256': '${{ steps.digest.outputs.zip }}' });
+        expect(jobs['verify']?.steps.find(step => step.id === 'digest')?.run).toContain('sha256sum dist/function.zip');
+        // The deploy script reads the two edge settings from SSM; no variable can replace them.
+        expect(jobs['deploy']?.steps.find(step => step.run?.includes('cfn-deploy'))?.env).toEqual({
+            ZIP_SHA256: '${{ needs.verify.outputs.zip-sha256 }}',
+            ...Object.fromEntries(['AWS_DEPLOYMENT_BUCKET_NAME', 'AWS_EXECUTION_ROLE_ARN', 'TRAINING_PROXY_KEY_PARAMETER', 'ORIGIN_VERIFY_SECRET_ID'].map(name => [name, `\${{ vars.${name} }}`])),
+        });
+        expect((jobs['verify']?.steps ?? []).flatMap(step => step.run ?? []).join('\n')).toMatch(/bun run validate\nbun run package\n[^]*cfn-lint" --regions us-west-2 --ignore-checks W6001 -- dist\/template\.json/);
+    });
 });
 
 describe('no secret material anywhere in configuration', () => {
-    const files = ['serverless.yml', 'infra/bootstrap.yml', '.github/workflows/ci.yml', '.env.example', 'scripts/deploy.sh', 'scripts/verify-deployment.mjs'];
+    const files = ['infra/app.yml', 'infra/bootstrap.yml', '.github/workflows/ci.yml', '.env.example', 'scripts/cfn-template.ts', 'scripts/cfn-deploy.ts', 'scripts/cfn-gate.ts', 'scripts/cfn-equivalence.ts', 'scripts/verify-deployment.mjs', 'tests/fixtures/live-template.json'];
 
     test('templates and workflows contain no secret values or long opaque tokens', async () => {
         for (const file of files) {
@@ -445,7 +529,7 @@ describe('no secret material anywhere in configuration', () => {
     test('the project never mentions a webhook query secret', async () => {
         const glob = new Bun.Glob('**/*.{ts,mjs,sh,yml,yaml,json,md,example}');
         for await (const file of glob.scan({ cwd: '.', dot: true })) {
-            if (file.startsWith('node_modules/') || file.startsWith('dist/') || file.startsWith('.serverless/') || file === 'bun.lock' || file === 'tests/infrastructure.test.ts') {
+            if (file.startsWith('node_modules/') || file.startsWith('dist/') || file === 'bun.lock' || file === 'tests/infrastructure.test.ts') {
                 continue;
             }
             const text = (await Bun.file(file).text()).toLowerCase();

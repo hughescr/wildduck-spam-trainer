@@ -1,25 +1,30 @@
 import { describe, expect, test } from 'bun:test';
+import { readSettings, render } from '../scripts/cfn-template';
 
 /**
- * Executes the actual CloudFront Function source from serverless.yml, with the
- * admin-owned SSM String substituted as Serverless's raw SSM resolver would.
+ * Executes the actual CloudFront Function source from infra/app.yml, rendered with the
+ * admin-owned SSM String as scripts/cfn-deploy.ts renders it.
  */
 interface Template {
-    resources: { Resources: {
+    Resources: {
         ViewerRequestFunction: { Properties: { FunctionCode: string; FunctionConfig: { Runtime: string }; AutoPublish: boolean } };
         PublicDistribution: { Properties: { DistributionConfig: {
             DefaultCacheBehavior: { OriginRequestPolicyId: string };
             Origins: { OriginCustomHeaders: { HeaderName: string; HeaderValue: string }[] }[];
         } } };
-    } };
+    };
 }
 interface Bootstrap {
     Parameters: { AllowedSourceIps: { Default: string; AllowedPattern: string; MaxLength: number } };
     Resources: { AllowedSourceIpsParameter: { Properties: { Name: string; Type: string; Value: unknown; AllowedPattern: string } } };
 }
-const template = Bun.YAML.parse(await Bun.file('serverless.yml').text()) as Template;
+const settings = readSettings({
+    AWS_DEPLOYMENT_BUCKET_NAME: 'test-bucket', AWS_EXECUTION_ROLE_ARN: 'arn:aws:iam::111122223333:role/wildduck-spam-trainer-prod-execution',
+    TRAINING_PROXY_KEY_PARAMETER: '/wildduck-spam-trainer/prod/training-proxy-key', ORIGIN_VERIFY_SECRET_ID: 'wildduck-spam-trainer/prod/origin-verify-key',
+});
+const rendered = (allowedSourceIps: string) => render(settings, { allowedSourceIps, rotationSerial: '1' }, { key: 'function.zip', version: '1.2.3' }) as unknown as Template;
 const bootstrap = Bun.YAML.parse(await Bun.file('infra/bootstrap.yml').text()) as Bootstrap;
-const source = template.resources.Resources.ViewerRequestFunction.Properties.FunctionCode;
+const source = (Bun.YAML.parse(await Bun.file('infra/app.yml').text()) as Template).Resources.ViewerRequestFunction.Properties.FunctionCode;
 const parameter = bootstrap.Parameters.AllowedSourceIps;
 const allowedPattern = new RegExp(parameter.AllowedPattern);
 
@@ -30,13 +35,9 @@ function substitute(allowed: string): string {
     if (!parameterAccepted(allowed)) {
         throw new Error('CloudFormation would reject this parameter value');
     }
-    // Resolve only the exact raw SSM reference used by the deployment template.
-    const code = source.replace(/\$\{([^}]+)\}/g, (_match, name: string) => {
-        if (name !== 'env:ALLOWED_SOURCE_IPS, ssm(raw):/wildduck-spam-trainer/prod/allowed-source-ips') {
-            throw new Error(`unexpected substitution ${name}`);
-        }
-        return allowed;
-    });
+    const code = rendered(allowed).Resources.ViewerRequestFunction.Properties.FunctionCode;
+    // The allowlist is the only thing that rendering puts into the source.
+    expect(code).toBe(source.replace('<<AllowedSourceIps>>', () => allowed));
     return code;
 }
 
@@ -62,15 +63,16 @@ describe('CloudFront viewer-request function (from the template)', () => {
     const handler = load();
 
     test('runs on cloudfront-js-2.0, auto-publishes, fits the 10 KB limit and uses only plain JS', () => {
-        expect(template.resources.Resources.ViewerRequestFunction.Properties.FunctionConfig.Runtime).toBe('cloudfront-js-2.0');
-        expect(template.resources.Resources.ViewerRequestFunction.Properties.AutoPublish).toBe(true);
+        const { Properties: properties } = rendered(parameter.Default).Resources.ViewerRequestFunction;
+        expect(properties.FunctionConfig.Runtime).toBe('cloudfront-js-2.0');
+        expect(properties.AutoPublish).toBe(true);
         const code = substitute('1.1.1.1,2.2.2.2,3.3.3.3');
         // The largest list CloudFormation accepts still keeps the function under 10 KB.
         const largest = Array.from({ length: 50 }, () => 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff').join(',');
         expect(Buffer.byteLength(substitute(largest), 'utf8')).toBeLessThan(10 * 1024);
         expect(code).not.toContain('`');
         expect(code).not.toMatch(/\brequire\s*\(|\bimport\b|\bprocess\b|\bBuffer\b/);
-        expect(source.match(/\$\{/g)).toHaveLength(1);
+        expect(source.match(/<</g)).toHaveLength(1);
     });
 
     test('default allowlist admits exactly the two WildDuck addresses', () => {
@@ -134,7 +136,7 @@ describe('CloudFront viewer-request function (from the template)', () => {
     });
 
     test('AllViewerExceptHostHeader preserves query strings/cookies while origin custom headers override viewer values', () => {
-        const config = template.resources.Resources.PublicDistribution.Properties.DistributionConfig;
+        const config = rendered(parameter.Default).Resources.PublicDistribution.Properties.DistributionConfig;
         expect(config.DefaultCacheBehavior.OriginRequestPolicyId).toBe('b689b0a8-53d0-40ab-baf2-68738e2966ac');
         const event = viewerEvent('54.71.178.94', '/hooks/wildduck', { 'x-origin-verify': { value: 'viewer-value' } });
         event.request.querystring = { probe: { value: 'one', multiValue: [{ value: 'one' }, { value: 'two' }] } };
@@ -147,10 +149,10 @@ describe('CloudFront viewer-request function (from the template)', () => {
         expect(event.request.cookies).toEqual(cookies);
         expect(result.headers?.['x-origin-verify']).toBeUndefined();
         const customHeaders = Object.fromEntries((config.Origins[0]?.OriginCustomHeaders ?? []).map(header => [header.HeaderName.toLowerCase(), { value: header.HeaderValue }]));
-        expect(customHeaders).toEqual({ 'x-origin-verify': { value: '{{resolve:secretsmanager:${env:ORIGIN_VERIFY_SECRET_ID}:SecretString}}' } });
+        expect(customHeaders).toEqual({ 'x-origin-verify': { value: '{{resolve:secretsmanager:wildduck-spam-trainer/prod/origin-verify-key:SecretString}}' } });
         const viewerHeaders = { ...result.headers, 'x-origin-verify': { value: 'viewer-value' } };
         const originHeaders = { ...viewerHeaders, ...customHeaders };
-        expect(originHeaders['x-origin-verify']).toEqual({ value: '{{resolve:secretsmanager:${env:ORIGIN_VERIFY_SECRET_ID}:SecretString}}' });
+        expect(originHeaders['x-origin-verify']).toEqual({ value: '{{resolve:secretsmanager:wildduck-spam-trainer/prod/origin-verify-key:SecretString}}' });
         expect(originHeaders['x-origin-verify']?.value).not.toBe('viewer-value');
     });
 

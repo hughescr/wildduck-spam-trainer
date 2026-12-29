@@ -1,0 +1,181 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "The AWS CloudFormation template for this Serverless application",
+  "Resources": {
+    "WebhookLogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/wildduck-spam-trainer-prod-webhook",
+        "RetentionInDays": 14,
+        "Tags": [{ "Key": "Project", "Value": "Email" }, { "Key": "Service", "Value": "wildduck-spam-trainer" }]
+      }
+    },
+    "WebhookLambdaFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "Code": {
+          "S3Bucket": "wildduck-spam-trainer-artifacts-example",
+          "S3Key": "serverless/wildduck-spam-trainer/prod/1767225600000-2026-01-01T00:00:00.000Z/function.zip"
+        },
+        "Handler": "handler.handler",
+        "Runtime": "nodejs26.x",
+        "FunctionName": "wildduck-spam-trainer-prod-webhook",
+        "MemorySize": 1024,
+        "Timeout": 25,
+        "Architectures": ["arm64"],
+        "Description": "wildduck-spam-trainer 0.1.2",
+        "Tags": [{ "Key": "Project", "Value": "Email" }, { "Key": "Service", "Value": "wildduck-spam-trainer" }],
+        "Environment": {
+          "Variables": {
+            "TRAINING_PROXY_KEY_PARAMETER": "/wildduck-spam-trainer/prod/training-proxy-key",
+            "ORIGIN_VERIFY_SECRET_ID": "wildduck-spam-trainer/prod/origin-verify-key"
+          }
+        },
+        "Role": "arn:aws:iam::111122223333:role/wildduck-spam-trainer-prod-execution",
+        "ReservedConcurrentExecutions": 5
+      },
+      "DependsOn": ["WebhookLogGroup"]
+    },
+    "WebhookLambdaVersionExample": {
+      "Type": "AWS::Lambda::Version",
+      "DeletionPolicy": "Retain",
+      "Properties": {
+        "FunctionName": { "Ref": "WebhookLambdaFunction" },
+        "CodeSha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "Description": "wildduck-spam-trainer 0.1.2"
+      }
+    },
+    "WebhookLambdaFunctionUrl": {
+      "Type": "AWS::Lambda::Url",
+      "Properties": {
+        "AuthType": "NONE",
+        "TargetFunctionArn": { "Fn::GetAtt": ["WebhookLambdaFunction", "Arn"] }
+      }
+    },
+    "WebhookLambdaPermissionFnUrl": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": { "Fn::GetAtt": ["WebhookLambdaFunction", "Arn"] },
+        "Action": "lambda:InvokeFunctionUrl",
+        "Principal": "*",
+        "FunctionUrlAuthType": "NONE"
+      }
+    },
+    "WebhookLambdaPermissionFnUrlInvokeFunction": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": { "Fn::GetAtt": ["WebhookLambdaFunction", "Arn"] },
+        "Action": "lambda:InvokeFunction",
+        "Principal": "*",
+        "InvokedViaFunctionUrl": true
+      }
+    },
+    "ViewerRequestFunction": {
+      "Type": "AWS::CloudFront::Function",
+      "Properties": {
+        "Name": "wildduck-spam-trainer-prod-viewer-request",
+        "AutoPublish": true,
+        "FunctionConfig": {
+          "Comment": "Source-IP allowlist for every path except exact /healthz and /readyz; drops viewer x-origin-verify",
+          "Runtime": "cloudfront-js-2.0"
+        },
+        "Tags": [{ "Key": "Project", "Value": "Email" }, { "Key": "Service", "Value": "wildduck-spam-trainer" }],
+        "FunctionCode": "var ALLOWED_SOURCE_IPS = '192.0.2.10,2001:db8::a11:10';\n\nfunction normalizeV4(text) {\n  var parts = text.split('.');\n  if (parts.length !== 4) { return null; }\n  var out = [];\n  for (var i = 0; i < 4; i++) {\n    if (!/^[0-9]{1,3}$/.test(parts[i])) { return null; }\n    var octet = parseInt(parts[i], 10);\n    if (octet > 255) { return null; }\n    out.push(String(octet));\n  }\n  return out.join('.');\n}\n\nfunction groupsOf(part) {\n  return part === '' ? [] : part.split(':');\n}\n\nfunction normalizeV6(text) {\n  var value = text.toLowerCase();\n  var tail = [];\n  if (value.indexOf('.') !== -1) {\n    var lastColon = value.lastIndexOf(':');\n    var v4 = normalizeV4(value.slice(lastColon + 1));\n    if (v4 === null) { return null; }\n    var o = v4.split('.');\n    tail = [(parseInt(o[0], 10) * 256 + parseInt(o[1], 10)).toString(16), (parseInt(o[2], 10) * 256 + parseInt(o[3], 10)).toString(16)];\n    value = value.slice(0, lastColon + 1);\n    if (value.slice(-2) !== '::') { value = value.slice(0, -1); }\n  }\n  var halves = value.split('::');\n  if (halves.length > 2) { return null; }\n  var head = groupsOf(halves[0]);\n  var rest = halves.length === 2 ? groupsOf(halves[1]) : [];\n  var count = head.length + rest.length + tail.length;\n  var groups;\n  if (halves.length === 2) {\n    if (count > 7) { return null; }\n    var fill = [];\n    for (var z = 0; z < 8 - count; z++) { fill.push('0'); }\n    groups = head.concat(fill, rest, tail);\n  } else {\n    if (count !== 8) { return null; }\n    groups = head.concat(tail);\n  }\n  for (var g = 0; g < 8; g++) {\n    if (!/^[0-9a-f]{1,4}$/.test(groups[g])) { return null; }\n    groups[g] = parseInt(groups[g], 16).toString(16);\n  }\n  if (groups.slice(0, 5).join(':') === '0:0:0:0:0' && groups[5] === 'ffff') {\n    var high = parseInt(groups[6], 16);\n    var low = parseInt(groups[7], 16);\n    return [high >> 8, high & 255, low >> 8, low & 255].join('.');\n  }\n  return groups.join(':');\n}\n\nfunction normalizeIp(text) {\n  if (typeof text !== 'string' || text.length < 2 || text.length > 45) { return null; }\n  return text.indexOf(':') === -1 ? normalizeV4(text) : normalizeV6(text);\n}\n\nvar ALLOWED = [];\nvar entries = ALLOWED_SOURCE_IPS.split(',');\nfor (var e = 0; e < entries.length; e++) {\n  var normalized = normalizeIp(entries[e]);\n  if (normalized !== null) { ALLOWED.push(normalized); }\n}\n\nfunction handler(event) {\n  var request = event.request;\n  // Belt and braces: CloudFront's origin custom header already overrides it.\n  if (request.headers) { delete request.headers['x-origin-verify']; }\n  // Exact matches only; every other path, however spelled, needs an allowed viewer.\n  if (request.uri === '/healthz' || request.uri === '/readyz') { return request; }\n  // event.viewer.ip is CloudFront's connection address; X-Forwarded-For is never read.\n  var viewer = normalizeIp(event.viewer ? event.viewer.ip : null);\n  if (viewer !== null && ALLOWED.indexOf(viewer) !== -1) { return request; }\n  return { statusCode: 403, statusDescription: 'Forbidden', headers: { 'cache-control': { value: 'no-store' } } };\n}\n"
+      }
+    },
+    "PublicDistribution": {
+      "Type": "AWS::CloudFront::Distribution",
+      "DeletionPolicy": "RetainExceptOnCreate",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "DistributionConfig": {
+          "Aliases": [{ "Fn::ImportValue": "wildduck-spam-trainer-prod-PublicDomainName" }],
+          "Comment": "wildduck-spam-trainer webhook edge (origin secret serial 1)",
+          "Enabled": true,
+          "IPV6Enabled": true,
+          "HttpVersion": "http2and3",
+          "PriceClass": "PriceClass_100",
+          "ViewerCertificate": {
+            "AcmCertificateArn": { "Fn::ImportValue": "wildduck-spam-trainer-prod-CertificateArn" },
+            "SslSupportMethod": "sni-only",
+            "MinimumProtocolVersion": "TLSv1.2_2021"
+          },
+          "Origins": [
+            {
+              "Id": "lambda-function-url",
+              "DomainName": { "Fn::Select": [2, { "Fn::Split": ["/", { "Fn::GetAtt": ["WebhookLambdaFunctionUrl", "FunctionUrl"] }] }] },
+              "CustomOriginConfig": { "OriginProtocolPolicy": "https-only", "OriginReadTimeout": 30, "OriginSSLProtocols": ["TLSv1.2"] },
+              "OriginCustomHeaders": [
+                { "HeaderName": "X-Origin-Verify", "HeaderValue": "{{resolve:secretsmanager:wildduck-spam-trainer/prod/origin-verify-key:SecretString}}" }
+              ]
+            }
+          ],
+          "DefaultCacheBehavior": {
+            "TargetOriginId": "lambda-function-url",
+            "ViewerProtocolPolicy": "https-only",
+            "AllowedMethods": ["GET", "HEAD", "OPTIONS", "PUT", "PATCH", "POST", "DELETE"],
+            "CachedMethods": ["GET", "HEAD"],
+            "CachePolicyId": "4135ea2d-6df8-44a3-9df3-4b5a84be39ad",
+            "OriginRequestPolicyId": "b689b0a8-53d0-40ab-baf2-68738e2966ac",
+            "FunctionAssociations": [
+              { "EventType": "viewer-request", "FunctionARN": { "Fn::GetAtt": ["ViewerRequestFunction", "FunctionARN"] } }
+            ]
+          },
+          "CustomErrorResponses": [
+            { "ErrorCode": 400, "ErrorCachingMinTTL": 0 },
+            { "ErrorCode": 403, "ErrorCachingMinTTL": 0 },
+            { "ErrorCode": 404, "ErrorCachingMinTTL": 0 },
+            { "ErrorCode": 405, "ErrorCachingMinTTL": 0 },
+            { "ErrorCode": 414, "ErrorCachingMinTTL": 0 },
+            { "ErrorCode": 416, "ErrorCachingMinTTL": 0 },
+            { "ErrorCode": 500, "ErrorCachingMinTTL": 0 },
+            { "ErrorCode": 501, "ErrorCachingMinTTL": 0 },
+            { "ErrorCode": 502, "ErrorCachingMinTTL": 0 },
+            { "ErrorCode": 503, "ErrorCachingMinTTL": 0 },
+            { "ErrorCode": 504, "ErrorCachingMinTTL": 0 }
+          ]
+        },
+        "Tags": [{ "Key": "Project", "Value": "Email" }, { "Key": "Service", "Value": "wildduck-spam-trainer" }]
+      }
+    },
+    "PublicDnsA": {
+      "Type": "AWS::Route53::RecordSet",
+      "Properties": {
+        "HostedZoneId": { "Fn::ImportValue": "wildduck-spam-trainer-prod-HostedZoneId" },
+        "Name": { "Fn::ImportValue": "wildduck-spam-trainer-prod-PublicDomainName" },
+        "Type": "A",
+        "AliasTarget": { "DNSName": { "Fn::GetAtt": ["PublicDistribution", "DomainName"] }, "HostedZoneId": "Z2FDTNDATAQYW2" }
+      }
+    },
+    "PublicDnsAAAA": {
+      "Type": "AWS::Route53::RecordSet",
+      "Properties": {
+        "HostedZoneId": { "Fn::ImportValue": "wildduck-spam-trainer-prod-HostedZoneId" },
+        "Name": { "Fn::ImportValue": "wildduck-spam-trainer-prod-PublicDomainName" },
+        "Type": "AAAA",
+        "AliasTarget": { "DNSName": { "Fn::GetAtt": ["PublicDistribution", "DomainName"] }, "HostedZoneId": "Z2FDTNDATAQYW2" }
+      }
+    }
+  },
+  "Outputs": {
+    "ServerlessDeploymentBucketName": {
+      "Value": "wildduck-spam-trainer-artifacts-example",
+      "Export": { "Name": "sls-wildduck-spam-trainer-prod-ServerlessDeploymentBucketName" }
+    },
+    "WebhookLambdaFunctionQualifiedArn": {
+      "Description": "Current Lambda function version",
+      "Value": { "Ref": "WebhookLambdaVersionExample" },
+      "Export": { "Name": "sls-wildduck-spam-trainer-prod-WebhookLambdaFunctionQualifiedArn" }
+    },
+    "WebhookLambdaFunctionUrl": {
+      "Description": "Lambda Function URL",
+      "Value": { "Fn::GetAtt": ["WebhookLambdaFunctionUrl", "FunctionUrl"] },
+      "Export": { "Name": "sls-wildduck-spam-trainer-prod-WebhookLambdaFunctionUrl" }
+    },
+    "PublicWebhookUrl": {
+      "Value": { "Fn::Join": ["", ["https://", { "Fn::ImportValue": "wildduck-spam-trainer-prod-PublicDomainName" }, "/hooks/wildduck"]] }
+    },
+    "DistributionId": { "Value": { "Ref": "PublicDistribution" } },
+    "DistributionDomainName": { "Value": { "Fn::GetAtt": ["PublicDistribution", "DomainName"] } }
+  }
+}

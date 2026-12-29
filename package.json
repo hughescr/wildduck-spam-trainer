@@ -12,16 +12,16 @@
   },
   "engines": {
     "node": ">=26 <27",
-    "bun": ">=1.4.4"
+    "bun": ">=1.5.0"
   },
   "dependencies": {
-    "@aws-sdk/client-secrets-manager": "^3.1156.0",
-    "@aws-sdk/client-ssm": "^3.1156.0"
+    "@aws-sdk/client-secrets-manager": "^3.1198.0",
+    "@aws-sdk/client-ssm": "^3.1198.0"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.4",
-    "oxlint": "^1.89.0",
-    "serverless": "^4.45.0"
+    "@types/bun": "^1.5.0",
+    "oxlint": "^1.100.0",
+    "tsrs": "^7.1.0"
   },
   "scripts": {
     "typecheck": "bun check --no-script",
@@ -30,13 +30,14 @@
     "build": "bun scripts/build.ts",
     "smoke": "node scripts/smoke.mjs",
     "validate": "bun check --no-script && bun run lint && bun test && bun run build && bun run smoke",
-    "package": "serverless package --stage prod",
-    "deploy": "bash scripts/deploy.sh",
+    "package": "bun scripts/cfn-template.ts --out dist/template.json",
+    "deploy:plan": "bun scripts/cfn-deploy.ts --plan",
+    "deploy": "bun scripts/cfn-deploy.ts",
+    "takeover:check": "bun scripts/cfn-equivalence.ts",
+    "takeover:plan": "bun scripts/cfn-deploy.ts --plan --takeover",
+    "takeover": "bun scripts/cfn-deploy.ts --takeover",
     "postversion": "bash scripts/postversion.sh",
     "gitflow:init": "bash scripts/init-gitflow.sh",
     "test:release": "bash scripts/test-release.sh"
-  },
-  "trustedDependencies": [
-    "serverless"
-  ]
+  }
 }
